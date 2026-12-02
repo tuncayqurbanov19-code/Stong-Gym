@@ -17,6 +17,7 @@ import { DebtsView } from './views/DebtsView';
 import { DailyReportView } from './views/DailyReportView';
 import { ExpensesView } from './views/ExpensesView';
 import { AdminPanelView } from './views/AdminPanelView';
+import { InventoryCountView } from './views/InventoryCountView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { Logo } from './components/Logo';
 
@@ -117,6 +118,7 @@ function MainApp() {
               <ProductsView initialSection={activeTab === 'depo' ? 'depo' : 'catalog'} />
             )}
             {activeTab === 'purchases' && isAdmin && <PurchasesView />}
+            {activeTab === 'inventory-count' && <InventoryCountView />}
             {(activeTab === 'debts' || activeTab === 'balances') && (
               <DebtsView initialTab={activeTab === 'balances' ? 'balances' : 'active_debtors'} />
             )}

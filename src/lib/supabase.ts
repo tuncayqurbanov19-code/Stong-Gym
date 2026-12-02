@@ -14,6 +14,9 @@ import {
   Expense,
   AppSettings,
   AuditLog,
+  InventoryCount,
+  InventoryCountItem,
+  InventoryCountStatus,
 } from '../types';
 
 export interface SupabaseConfig {
@@ -130,6 +133,8 @@ export function mapProductToDB(p: Product) {
     category: p.category,
     volume: p.volume || null,
     initial_stock: p.initialStock,
+    adjustment_offset: Number(p.adjustmentOffset) || 0,
+    ...(p.currentStock !== undefined ? { current_stock: Number(p.currentStock) || 0 } : {}),
     min_stock_alert: p.minStockAlert,
     note: p.note || null,
     image: p.image || null,
@@ -147,6 +152,8 @@ export function mapDBToProduct(row: any): Product {
     category: row.category,
     volume: row.volume || undefined,
     initialStock: Number(row.initial_stock) || 0,
+    adjustmentOffset: Number(row.adjustment_offset) || 0,
+    currentStock: row.current_stock !== null && row.current_stock !== undefined ? Number(row.current_stock) : undefined,
     minStockAlert: Number(row.min_stock_alert) || 0,
     note: row.note || undefined,
     image: row.image || undefined,
@@ -243,6 +250,7 @@ export function mapPurchaseToDB(p: PurchaseIntake) {
     quantity: p.quantity,
     paid_amount: p.paidAmount,
     note: p.note || null,
+    idempotency_key: p.idempotencyKey || null,
     created_at: p.createdAt,
     created_by: p.createdBy,
   };
@@ -257,6 +265,7 @@ export function mapDBToPurchase(row: any): PurchaseIntake {
     quantity: Number(row.quantity) || 0,
     paidAmount: Number(row.paid_amount) || 0,
     note: row.note || undefined,
+    idempotencyKey: row.idempotency_key || undefined,
     createdAt: row.created_at,
     createdBy: row.created_by,
   };
@@ -544,6 +553,7 @@ export function mapDepoMovementToDB(m: DepoMovement) {
     total_amount: m.totalAmount ?? null,
     customer_name: m.customerName || null,
     reference_id: m.referenceId || null,
+    count_id: m.countId || null,
     movement_date: m.date,
     movement_time: m.time || '00:00',
     source_label: m.sourceLabel || null,
@@ -567,6 +577,7 @@ export function mapDBToDepoMovement(row: any): DepoMovement {
     totalAmount: row.total_amount !== null && row.total_amount !== undefined ? Number(row.total_amount) : undefined,
     customerName: row.customer_name || undefined,
     referenceId: row.reference_id || undefined,
+    countId: row.count_id || undefined,
     date: row.movement_date,
     time: row.movement_time || '00:00',
     sourceLabel: row.source_label || undefined,
@@ -574,6 +585,69 @@ export function mapDBToDepoMovement(row: any): DepoMovement {
     createdBy: row.created_by || 'admin',
     idempotencyKey: row.idempotency_key || undefined,
     createdAt: row.created_at || new Date().toISOString(),
+  };
+}
+
+export function mapInventoryCountToDB(c: InventoryCount) {
+  return {
+    id: c.id,
+    count_number: c.countNumber,
+    count_date: c.countDate,
+    note: c.note || null,
+    status: c.status,
+    created_by: c.createdBy || 'admin',
+    confirmed_by: c.confirmedBy || null,
+    confirmed_at: c.confirmedAt || null,
+    created_at: c.createdAt,
+    updated_at: c.updatedAt,
+  };
+}
+
+export function mapDBToInventoryCount(row: any, items: InventoryCountItem[] = []): InventoryCount {
+  return {
+    id: row.id,
+    countNumber: row.count_number,
+    countDate: row.count_date,
+    note: row.note || undefined,
+    status: (row.status || 'draft') as InventoryCountStatus,
+    createdBy: row.created_by || 'admin',
+    confirmedBy: row.confirmed_by || undefined,
+    confirmedAt: row.confirmed_at || undefined,
+    createdAt: row.created_at || new Date().toISOString(),
+    updatedAt: row.updated_at || new Date().toISOString(),
+    items,
+  };
+}
+
+export function mapInventoryCountItemToDB(item: InventoryCountItem) {
+  return {
+    id: item.id,
+    count_id: item.countId,
+    product_id: item.productId,
+    product_name: item.productName,
+    system_qty: Math.trunc(Number(item.systemQty) || 0),
+    real_qty: Math.max(0, Math.trunc(Number(item.realQty) || 0)),
+    note: item.note || null,
+    updated_at: item.updatedAt || new Date().toISOString(),
+  };
+}
+
+export function mapDBToInventoryCountItem(row: any): InventoryCountItem {
+  const systemQty = Number(row.system_qty) || 0;
+  const realQty = Number(row.real_qty) || 0;
+  return {
+    id: row.id,
+    countId: row.count_id,
+    productId: row.product_id,
+    productName: row.product_name,
+    systemQty,
+    realQty,
+    difference:
+      row.difference !== null && row.difference !== undefined
+        ? Number(row.difference)
+        : realQty - systemQty,
+    note: row.note || undefined,
+    updatedAt: row.updated_at || new Date().toISOString(),
   };
 }
 

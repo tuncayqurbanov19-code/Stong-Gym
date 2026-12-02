@@ -1,4 +1,4 @@
-import { DailyReport, DebtRecord, Expense, Product, PurchaseIntake, Sale } from '../types';
+import { DailyReport, DebtRecord, Expense, InventoryCount, Product, PurchaseIntake, Sale, WarehousePeriodRow } from '../types';
 import { formatAZN, formatDateAZ } from './dateUtils';
 import {
   BalanceCashWithdrawalItem,
@@ -521,3 +521,102 @@ export function parseProductsCSV(csvText: string): Partial<Product>[] {
 
   return parsed;
 }
+
+/**
+ * Exports date-range warehouse stock report to UTF-8 BOM CSV
+ */
+export function exportWarehousePeriodToCSV(
+  rows: WarehousePeriodRow[],
+  startDate: string,
+  endDate: string
+): void {
+  const headers = [
+    'Məhsul',
+    'Barkod',
+    'Kateqoriya',
+    'Dövrün Əvvəli Qalıq',
+    'Gəlib (+)',
+    'Satılıb (−)',
+    'Düzəliş / Sayım',
+    'Dövrün Sonu Qalıq',
+    'Cari Canlı Qalıq',
+  ];
+
+  const dataRows = rows.map(r => [
+    escapeCsvField(r.product.name),
+    escapeCsvField(r.product.barcode || ''),
+    escapeCsvField(r.product.category || ''),
+    escapeCsvField(r.openingStock),
+    escapeCsvField(r.receivedIn),
+    escapeCsvField(r.soldOut),
+    escapeCsvField(r.adjustmentDelta),
+    escapeCsvField(r.closingStock),
+    escapeCsvField(r.currentLiveStock),
+  ]);
+
+  const totals = rows.reduce(
+    (acc, r) => ({
+      opening: acc.opening + r.openingStock,
+      in: acc.in + r.receivedIn,
+      out: acc.out + r.soldOut,
+      adj: acc.adj + r.adjustmentDelta,
+      closing: acc.closing + r.closingStock,
+      live: acc.live + r.currentLiveStock,
+    }),
+    { opening: 0, in: 0, out: 0, adj: 0, closing: 0, live: 0 }
+  );
+
+  dataRows.push([
+    escapeCsvField('ÜMUMİ YEKUN'),
+    escapeCsvField(''),
+    escapeCsvField(''),
+    escapeCsvField(totals.opening),
+    escapeCsvField(totals.in),
+    escapeCsvField(totals.out),
+    escapeCsvField(totals.adj),
+    escapeCsvField(totals.closing),
+    escapeCsvField(totals.live),
+  ]);
+
+  const csvContent = '\uFEFF' + [headers.join(','), ...dataRows.map(r => r.join(','))].join('\r\n');
+  const rangeLabel = startDate === endDate ? startDate : `${startDate}_${endDate}`;
+  downloadFile(csvContent, `Anbar_Dovriyye_${rangeLabel}.csv`);
+}
+
+/**
+ * Exports a single Inventory Count (Sayım) session to UTF-8 BOM CSV
+ */
+export function exportInventoryCountToCSV(count: InventoryCount): void {
+  const headers = [
+    'Sayım №',
+    'Tarix',
+    'Status',
+    'Məhsul',
+    'Sistem Qalığı',
+    'Real Say',
+    'Fərq (Real − Sistem)',
+    'Vəziyyət',
+    'Qeyd',
+  ];
+
+  const statusLabel = count.status === 'confirmed' ? 'Təsdiqlənmiş' : 'Qaralama';
+  const dataRows = (count.items || []).map(item => {
+    const diff = item.realQty - item.systemQty;
+    const state = diff > 0 ? 'Artıq' : diff < 0 ? 'Çatışmazlıq' : 'Uyğun';
+    return [
+      escapeCsvField(count.countNumber),
+      escapeCsvField(formatDateAZ(count.countDate)),
+      escapeCsvField(statusLabel),
+      escapeCsvField(item.productName),
+      escapeCsvField(item.systemQty),
+      escapeCsvField(item.realQty),
+      escapeCsvField(diff),
+      escapeCsvField(state),
+      escapeCsvField(item.note || ''),
+    ];
+  });
+
+  const csvContent = '\uFEFF' + [headers.join(','), ...dataRows.map(r => r.join(','))].join('\r\n');
+  downloadFile(csvContent, `Sayim_${count.countNumber}_${count.countDate}.csv`);
+}
+

@@ -20,7 +20,7 @@ import { TablePagination } from '../components/TablePagination';
 const PAGE_SIZE = 15;
 
 export const PurchasesView: React.FC = () => {
-  const { products, purchases, addPurchase, deletePurchase, currentUser, settings, showToast } = useApp();
+  const { products, purchases, addPurchase, deletePurchase, getProductStock, currentUser, settings, showToast } = useApp();
   const isAdmin = currentUser?.role === 'admin';
   const primaryColor = settings.primaryColor || '#E32636';
 
@@ -31,9 +31,22 @@ export const PurchasesView: React.FC = () => {
   const [paidAmount, setPaidAmount] = useState('');
   const [date, setDate] = useState(getTodayISODate());
   const [note, setNote] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
+
+  useEffect(() => {
+    if (!selectedProductId && products.length > 0) {
+      setSelectedProductId(products[0].id);
+    }
+  }, [products, selectedProductId]);
+
+  const selectedProduct = products.find(p => p.id === selectedProductId) || null;
+  const currentSelectedStock = selectedProduct ? getProductStock(selectedProduct.id) : 0;
+  const parsedIncomingQty = Math.max(0, parseInt(quantity, 10) || 0);
+  const projectedTotalStock = currentSelectedStock + parsedIncomingQty;
 
   // Summary by product
   const productSummary: Record<string, { quantity: number; amount: number; name: string }> = {};
@@ -70,27 +83,61 @@ export const PurchasesView: React.FC = () => {
     }
   };
 
-  const handleSavePurchase = (e: React.FormEvent) => {
+  const openPurchaseModal = (prodId?: string, customQty = '20') => {
+    const target = (prodId ? products.find(p => p.id === prodId) : products[0]) || products[0];
+    if (target) {
+      setSelectedProductId(target.id);
+      setQuantity(customQty);
+      const q = parseFloat(customQty) || 0;
+      setPaidAmount((q * (target.buyPrice || 0)).toFixed(2));
+    }
+    setDate(getTodayISODate());
+    setNote('');
+    setIdempotencyKey(`pur-ui-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    setIsModalOpen(true);
+  };
+
+  const handleSavePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+
     const prod = products.find(p => p.id === selectedProductId);
     if (!prod) return;
 
     const qty = parseInt(quantity, 10) || 0;
     const paid = parseFloat(paidAmount) || 0;
-    if (qty <= 0) return;
+    if (qty <= 0) {
+      showToast('error', 'Gələn miqdar ən azı 1 ədəd olmalıdır.');
+      return;
+    }
 
-    addPurchase({
-      date,
-      productId: prod.id,
-      productName: prod.name,
-      quantity: qty,
-      paidAmount: paid,
-      note: note.trim() || undefined,
-    });
+    setIsSubmitting(true);
+    try {
+      const res = await addPurchase({
+        date,
+        productId: prod.id,
+        productName: prod.name,
+        quantity: qty,
+        paidAmount: paid,
+        note: note.trim() || undefined,
+        idempotencyKey: idempotencyKey || undefined,
+      });
 
-    showToast('success', `"${prod.name}" (+${qty} ədəd) depoya qəbul edildi.`);
-    setIsModalOpen(false);
-    setNote('');
+      if (!res.success) {
+        showToast('error', res.error || 'Mal qəbulu saxlanılmadı.');
+        return;
+      }
+
+      const finalStock = res.stockAfter ?? (getProductStock(prod.id));
+      showToast(
+        'success',
+        `"${prod.name}" (+${qty} ədəd) depoya qəbul edildi. Yeni qalıq: ${finalStock} ədəd.`
+      );
+      setIsModalOpen(false);
+      setNote('');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const filteredPurchases = purchases.filter(p => {
@@ -113,16 +160,7 @@ export const PurchasesView: React.FC = () => {
     const matched = findProductByBarcode(products, code);
     if (matched) {
       playAlertSound('success');
-      setSelectedProductId(matched.id);
-      const q = parseFloat(quantity) || 20;
-      setQuantity(String(q));
-      if (matched.buyPrice) {
-        setPaidAmount((q * matched.buyPrice).toFixed(2));
-      } else {
-        setPaidAmount('0');
-      }
-      setDate(getTodayISODate());
-      setIsModalOpen(true);
+      openPurchaseModal(matched.id, String(parseFloat(quantity) || 20));
       showToast('success', `"${matched.name}" mal qəbulu üçün seçildi.`);
     } else {
       playAlertSound('warning');
@@ -170,16 +208,7 @@ export const PurchasesView: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => {
-              const first = products[0];
-              if (first) {
-                setSelectedProductId(first.id);
-                setQuantity('20');
-                setPaidAmount((20 * (first.buyPrice || 0)).toFixed(2));
-              }
-              setDate(getTodayISODate());
-              setIsModalOpen(true);
-            }}
+            onClick={() => openPurchaseModal()}
             style={{ backgroundColor: primaryColor }}
             className="px-4 py-2 text-xs font-semibold text-white rounded-[10px] transition-all hover:opacity-90 flex items-center gap-1.5 whitespace-nowrap shadow-xs"
           >
@@ -458,6 +487,35 @@ export const PurchasesView: React.FC = () => {
                 </div>
               </div>
 
+              {selectedProduct && (
+                <div className="p-3.5 rounded-[12px] bg-[#FAFAFA] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#888888]">
+                    <span>Canlı Depo Qalıq Hesablaması</span>
+                    <span className="font-mono text-[#171717] dark:text-zinc-300">{formatDateAZ(date)}</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 pt-0.5 text-center">
+                    <div className="p-2 rounded-[8px] bg-white dark:bg-[#171717] border border-[#E5E5E5] dark:border-[#262626]">
+                      <span className="text-[10px] text-[#888888] block">Əvvəlki qalıq</span>
+                      <span className="text-sm font-mono tabular-nums font-bold text-[#171717] dark:text-white">
+                        {currentSelectedStock} əd.
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-[8px] bg-emerald-500/10 border border-emerald-500/20">
+                      <span className="text-[10px] text-emerald-700 dark:text-emerald-300 block">Daxil olur</span>
+                      <span className="text-sm font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400">
+                        +{parsedIncomingQty} əd.
+                      </span>
+                    </div>
+                    <div className="p-2 rounded-[8px] bg-[#E32636]/10 border border-[#E32636]/25">
+                      <span className="text-[10px] text-[#E32636] block">Yeni ümumi qalıq</span>
+                      <span className="text-sm font-mono tabular-nums font-bold text-[#E32636]">
+                        {projectedTotalStock} əd.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="block text-[11px] font-semibold text-[#888888] uppercase tracking-wider mb-1.5">
                   Qeyd (Təchizatçı, faktura № və s.)
@@ -474,17 +532,19 @@ export const PurchasesView: React.FC = () => {
               <div className="pt-3 border-t border-[#E5E5E5] dark:border-[#262626] flex justify-end gap-2">
                 <button
                   type="button"
+                  disabled={isSubmitting}
                   onClick={() => setIsModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-[#888888] hover:text-[#171717] dark:hover:text-white rounded-[10px]"
+                  className="px-4 py-2 text-xs font-semibold text-[#888888] hover:text-[#171717] dark:hover:text-white rounded-[10px] disabled:opacity-50"
                 >
                   Ləğv et
                 </button>
                 <button
                   type="submit"
+                  disabled={isSubmitting || parsedIncomingQty <= 0 || !selectedProduct}
                   style={{ backgroundColor: primaryColor }}
-                  className="px-5 py-2 text-xs font-semibold text-white rounded-[10px] hover:opacity-90"
+                  className="px-5 py-2 text-xs font-semibold text-white rounded-[10px] hover:opacity-90 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity"
                 >
-                  Depoya Qəbul Et
+                  {isSubmitting ? 'Yadda saxlanır...' : 'Depoya Qəbul Et'}
                 </button>
               </div>
             </form>

@@ -11,7 +11,6 @@ import {
   Download,
   Calendar,
   ArrowRight,
-  PackageCheck,
   Layers,
   Droplets,
   Dumbbell,
@@ -48,10 +47,9 @@ import {
   formatSalePaymentLabel,
 } from '../utils/financialCalculations';
 import { exportSalesToCSV } from '../utils/exportUtils';
-import { TablePagination } from '../components/TablePagination';
 
 export type DashboardPeriod = 'today' | 'week' | 'month' | 'custom';
-export type DashboardSubTab = 'summary' | 'products' | 'finance' | 'stock';
+export type DashboardSubTab = 'summary' | 'products' | 'finance';
 
 export const DashboardView: React.FC<{ onNavigate: (tab: string) => void }> = ({ onNavigate }) => {
   const {
@@ -84,9 +82,8 @@ export const DashboardView: React.FC<{ onNavigate: (tab: string) => void }> = ({
   });
   const [customEnd, setCustomEnd] = useState<string>(todayISO);
 
-  // Sub-tab State: İcmal, Məhsullar, Maliyyə, Depo
+  // Sub-tab State: İcmal, Məhsullar, Maliyyə
   const [activeSubTab, setActiveSubTab] = useState<DashboardSubTab>('summary');
-  const [stockPage, setStockPage] = useState(1);
 
   const [expandedCategories, setExpandedCategories] = useState<Record<string, boolean>>({
     Su: true,
@@ -197,13 +194,6 @@ export const DashboardView: React.FC<{ onNavigate: (tab: string) => void }> = ({
     () => getLowStockProducts(products, purchases, sales, settings.minStockThreshold),
     [products, purchases, sales, settings.minStockThreshold]
   );
-
-  // Paginated Depo Stock table (15 rows/page)
-  const STOCK_PAGE_SIZE = 15;
-  const paginatedStocks = useMemo(() => {
-    const start = (stockPage - 1) * STOCK_PAGE_SIZE;
-    return allStocksList.slice(start, start + STOCK_PAGE_SIZE);
-  }, [allStocksList, stockPage]);
 
   // Debt & Customer Balances overview
   const debtOverview = useMemo(() => calculateDebtOverview(debts), [debts]);
@@ -513,24 +503,6 @@ export const DashboardView: React.FC<{ onNavigate: (tab: string) => void }> = ({
         >
           <DollarSign className="w-4 h-4 text-emerald-500" />
           <span>Maliyyə & Balans</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('stock')}
-          className={`flex-1 min-w-[130px] py-2 px-3 text-xs sm:text-sm font-semibold rounded-[8px] transition-colors flex items-center justify-center gap-2 whitespace-nowrap ${
-            activeSubTab === 'stock'
-              ? 'bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white'
-              : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
-          }`}
-        >
-          <Warehouse className="w-4 h-4 text-amber-500" />
-          <span>Depo & Qalıqlar</span>
-          {lowStockItems.length > 0 && (
-            <span className="px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[6px] bg-[#E32636] text-white">
-              {lowStockItems.length}
-            </span>
-          )}
         </button>
       </div>
 
@@ -1430,151 +1402,6 @@ export const DashboardView: React.FC<{ onNavigate: (tab: string) => void }> = ({
                   </div>
                 ))}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: DEPO & QALIQLAR */}
-      {activeSubTab === 'stock' && (
-        <div className="space-y-5">
-          {lowStockItems.length > 0 ? (
-            <div className="p-4 rounded-[14px] bg-[#E32636]/10 border border-[#E32636]/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-[10px] bg-[#E32636] text-white flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5" />
-                </div>
-                <div>
-                  <h4 className="text-sm font-semibold text-[#171717] dark:text-white">
-                    {lowStockItems.length} məhsulun qalığı kritik həddədir ({settings.minStockThreshold} əd. və ya az)
-                  </h4>
-                  <p className="text-xs text-[#525252] dark:text-zinc-300 mt-0.5">
-                    {lowStockItems.map((i) => `${i.product.name} (${i.activeStock} əd.)`).join(' · ')}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => onNavigate('purchases')}
-                className="px-3.5 py-2 bg-[#E32636] hover:bg-[#c91e2d] text-white font-semibold text-xs rounded-[10px] transition-colors shrink-0"
-              >
-                Mal Qəbulu Et
-              </button>
-            </div>
-          ) : (
-            <div className="p-4 rounded-[14px] bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 flex items-center gap-3 text-xs font-medium">
-              <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
-              <span>Bütün məhsulların anbar qalığı normal səviyyədədir.</span>
-            </div>
-          )}
-
-          <div className="rounded-[14px] bg-white dark:bg-[#171717] border border-[#E5E5E5] dark:border-[#262626] overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E5E5E5] dark:border-[#262626] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <PackageCheck className="w-5 h-5 text-[#E32636]" />
-                <h3 className="text-sm font-semibold text-[#171717] dark:text-white">
-                  Depo Məhsullarının Aktiv Qalığı ({allStocksList.length})
-                </h3>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onNavigate('depo')}
-                  className="px-3 py-1.5 text-xs font-semibold bg-[#F5F5F5] dark:bg-[#222222] hover:bg-[#EBEBEB] dark:hover:bg-[#2A2A2A] text-[#171717] dark:text-white rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] transition-colors"
-                >
-                  Depo Jurnalı
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('products')}
-                  style={{ backgroundColor: primaryColor }}
-                  className="px-3 py-1.5 text-xs font-semibold text-white rounded-[10px] transition-opacity hover:opacity-90"
-                >
-                  Məhsul Əlavə Et
-                </button>
-              </div>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAFAFA] dark:bg-[#141414] border-b border-[#E5E5E5] dark:border-[#262626] text-[10px] font-semibold text-[#888888] uppercase tracking-wider">
-                  <tr>
-                    <th className="py-2.5 px-5">Məhsul</th>
-                    <th className="py-2.5 px-3">Kateqoriya</th>
-                    <th className="py-2.5 px-3 text-right">Qiymət</th>
-                    <th className="py-2.5 px-3 text-right">Daxil Olan</th>
-                    <th className="py-2.5 px-3 text-right">Satılan</th>
-                    <th className="py-2.5 px-3 text-right">Aktiv Qalıq</th>
-                    <th className="py-2.5 px-5 text-right">Vəziyyət</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
-                  {paginatedStocks.map((stock) => {
-                    const isLow = stock.isLowStock;
-                    const isOut = stock.activeStock <= 0;
-
-                    return (
-                      <tr
-                        key={stock.product.id}
-                        className="hover:bg-[#FAFAFA] dark:hover:bg-[#1E1E1E] transition-colors"
-                      >
-                        <td className="py-3 px-5 font-medium text-[#171717] dark:text-white">
-                          <div>{stock.product.name}</div>
-                          {stock.product.barcode && (
-                            <div className="text-[10px] text-[#888888] font-mono">
-                              {stock.product.barcode}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-3 px-3 text-[#888888]">{stock.product.category}</td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-[#525252] dark:text-zinc-300">
-                          {formatAZN(stock.product.salePrice)}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-[#888888]">
-                          {stock.initialStock + stock.totalPurchased}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-[#888888]">
-                          {stock.totalSold}
-                        </td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums font-bold text-sm">
-                          <span
-                            className={
-                              isOut
-                                ? 'text-[#E32636]'
-                                : isLow
-                                ? 'text-amber-500'
-                                : 'text-[#171717] dark:text-white'
-                            }
-                          >
-                            {stock.activeStock}
-                          </span>
-                        </td>
-                        <td className="py-3 px-5 text-right">
-                          <span
-                            className={`px-2 py-0.5 rounded-[6px] text-[10px] font-semibold border ${
-                              isOut
-                                ? 'bg-[#E32636]/10 text-[#E32636] border-[#E32636]/30'
-                                : isLow
-                                ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30'
-                                : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30'
-                            }`}
-                          >
-                            {isOut ? 'Bitib' : isLow ? 'Az qalıb' : 'Normal'}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-
-            <TablePagination
-              totalItems={allStocksList.length}
-              pageSize={STOCK_PAGE_SIZE}
-              currentPage={stockPage}
-              onPageChange={setStockPage}
-              primaryColor={primaryColor}
-            />
           </div>
         </div>
       )}

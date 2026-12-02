@@ -20,6 +20,8 @@ export interface Product {
   category: string;
   volume?: string;
   initialStock: number;
+  adjustmentOffset?: number;
+  currentStock?: number;
   minStockAlert: number;
   note?: string;
   createdAt: string;
@@ -33,6 +35,7 @@ export interface PurchaseIntake {
   quantity: number;
   paidAmount: number;
   note?: string;
+  idempotencyKey?: string;
   createdAt: string;
   createdBy: string;
 }
@@ -188,7 +191,8 @@ export type DepoMovementType =
   | 'normal_sale_out'
   | 'balance_product_out'
   | 'purchase_in'
-  | 'manual_adjustment';
+  | 'manual_adjustment'
+  | 'inventory_count_adjustment';
 
 export interface DepoMovement {
   id: string;
@@ -202,12 +206,71 @@ export interface DepoMovement {
   totalAmount?: number;
   customerName?: string;
   referenceId?: string;
+  countId?: string;
+  countNumber?: string;
   date: string; // YYYY-MM-DD
   time: string; // HH:mm
   sourceLabel?: string; // məs: 'Müştəri balansından məhsul çıxarışı'
   note?: string;
   createdBy: string;
   idempotencyKey?: string;
+  createdAt: string;
+}
+
+export type InventoryCountStatus = 'draft' | 'confirmed';
+
+export interface InventoryCountItem {
+  id: string;
+  countId: string;
+  productId: string;
+  productName: string;
+  systemQty: number;
+  realQty: number;
+  difference: number; // realQty - systemQty
+  note?: string;
+  updatedAt: string;
+}
+
+export interface InventoryCount {
+  id: string;
+  countNumber: string;
+  countDate: string; // YYYY-MM-DD
+  note?: string;
+  status: InventoryCountStatus;
+  createdBy: string;
+  confirmedBy?: string;
+  confirmedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  items: InventoryCountItem[];
+}
+
+export interface WarehousePeriodRow {
+  product: Product;
+  openingStock: number;
+  receivedIn: number;
+  soldOut: number;
+  adjustmentDelta: number;
+  closingStock: number;
+  currentLiveStock: number;
+}
+
+export interface ProductMovementLedgerEntry {
+  id: string;
+  productId: string;
+  productName: string;
+  operationType: DepoMovementType;
+  operationLabel: 'Mal qəbulu' | 'Satış' | 'Balansdan çıxarış' | 'Admin düzəlişi' | 'Sayım düzəlişi';
+  quantityDelta: number;
+  stockBefore: number;
+  stockAfter: number;
+  date: string;
+  time: string;
+  actor: string;
+  note?: string;
+  referenceId?: string;
+  countId?: string;
+  countNumber?: string;
   createdAt: string;
 }
 

@@ -5,6 +5,8 @@ import {
   calculateAllProductStocks,
   getLowStockProducts,
   buildDepoMovementsLedger,
+  calculateWarehouseStockForPeriod,
+  buildProductMovementHistory,
 } from './stockCalculations';
 import {
   calculatePaymentBreakdown,
@@ -35,6 +37,7 @@ import {
   DailyReport,
   CustomerAccount,
   DepoMovement,
+  InventoryCount,
 } from '../types';
 
 test('Active stock calculation: initial + purchased - sold', () => {
@@ -849,6 +852,209 @@ test('Cancelled sales are excluded from metrics, Depo stock, and product breakdo
   assert.equal(staffBreakdown.rows[0].soldProducts.length, 1);
   assert.equal(staffBreakdown.rows[0].soldProducts[0].quantity, 2);
 });
+
+test('Date-range warehouse search & purchase math: 7 + 120 = 127 opening/incoming/sold/closing reconciliation', () => {
+  const water1L: Product = {
+    id: 'p-1l',
+    name: '1 L Su',
+    barcode: '47600102',
+    salePrice: 1.0,
+    buyPrice: 0.4,
+    category: 'Su',
+    initialStock: 10,
+    minStockAlert: 5,
+    createdAt: '2026-11-01',
+  };
+
+  const purchases: PurchaseIntake[] = [
+    {
+      id: 'pur-nov20',
+      date: '2026-11-20',
+      productId: 'p-1l',
+      productName: '1 L Su',
+      quantity: 120,
+      paidAmount: 48,
+      note: 'Topdan gəliş',
+      createdAt: '2026-11-20T09:00:00Z',
+      createdBy: 'admin',
+    },
+  ];
+
+  const sales: Sale[] = [
+    {
+      id: 's-nov19',
+      date: '2026-11-19',
+      time: '15:00',
+      items: [{ productId: 'p-1l', productName: '1 L Su', quantity: 3, unitPrice: 1, totalPrice: 3 }],
+      totalAmount: 3,
+      paymentType: 'naqd',
+      isConfirmed: true,
+      createdAt: '2026-11-19T15:00:00Z',
+      createdBy: 'isci',
+    },
+    {
+      id: 's-nov21',
+      date: '2026-11-21',
+      time: '12:00',
+      items: [{ productId: 'p-1l', productName: '1 L Su', quantity: 5, unitPrice: 1, totalPrice: 5 }],
+      totalAmount: 5,
+      paymentType: 'kart',
+      isConfirmed: true,
+      createdAt: '2026-11-21T12:00:00Z',
+      createdBy: 'isci',
+    },
+  ];
+
+  // Single date 2026-11-20: before purchase = 7, +120 incoming => 127 closing
+  const nov20 = calculateWarehouseStockForPeriod({
+    products: [water1L],
+    purchases,
+    sales,
+    depoMovements: [],
+    startDate: '2026-11-20',
+    endDate: '2026-11-20',
+  });
+  assert.equal(nov20.rows[0].openingStock, 7);
+  assert.equal(nov20.rows[0].receivedIn, 120);
+  assert.equal(nov20.rows[0].soldOut, 0);
+  assert.equal(nov20.rows[0].closingStock, 127);
+  assert.equal(nov20.rows[0].currentLiveStock, 122);
+  assert.equal(nov20.totals.closingStock, 127);
+
+  // Range 2026-11-20 .. 2026-11-22: opening 7 + 120 - 5 = 122
+  const nov20to22 = calculateWarehouseStockForPeriod({
+    products: [water1L],
+    purchases,
+    sales,
+    depoMovements: [],
+    startDate: '2026-11-20',
+    endDate: '2026-11-22',
+  });
+  assert.equal(nov20to22.rows[0].openingStock, 7);
+  assert.equal(nov20to22.rows[0].receivedIn, 120);
+  assert.equal(nov20to22.rows[0].soldOut, 5);
+  assert.equal(nov20to22.rows[0].closingStock, 122);
+});
+
+test('Inventory count adjustmentOffset & per-product chronological ledger with stockBefore -> stockAfter', () => {
+  const water1L: Product = {
+    id: 'p-1l',
+    name: '1 L Su',
+    barcode: '47600102',
+    salePrice: 1.0,
+    buyPrice: 0.4,
+    category: 'Su',
+    initialStock: 10,
+    adjustmentOffset: -7, // Count reduced 127 -> 120
+    minStockAlert: 5,
+    createdAt: '2026-11-01',
+  };
+
+  const purchases: PurchaseIntake[] = [
+    {
+      id: 'pur-1',
+      date: '2026-11-20',
+      productId: 'p-1l',
+      productName: '1 L Su',
+      quantity: 120,
+      paidAmount: 48,
+      createdAt: '2026-11-20T09:00:00Z',
+      createdBy: 'admin',
+    },
+  ];
+
+  const sales: Sale[] = [
+    {
+      id: 'sale-1',
+      date: '2026-11-19',
+      time: '15:00',
+      items: [{ productId: 'p-1l', productName: '1 L Su', quantity: 3, unitPrice: 1, totalPrice: 3 }],
+      totalAmount: 3,
+      paymentType: 'naqd',
+      isConfirmed: true,
+      createdAt: '2026-11-19T15:00:00Z',
+      createdBy: 'isci',
+    },
+  ];
+
+  const inventoryCounts: InventoryCount[] = [
+    {
+      id: 'cnt-1',
+      countNumber: 'SAY-20261122-01',
+      countDate: '2026-11-22',
+      status: 'confirmed',
+      createdBy: 'isci',
+      confirmedBy: 'admin',
+      confirmedAt: '2026-11-22T18:00:00Z',
+      createdAt: '2026-11-22T17:30:00Z',
+      updatedAt: '2026-11-22T18:00:00Z',
+      items: [
+        {
+          id: 'ici-1',
+          countId: 'cnt-1',
+          productId: 'p-1l',
+          productName: '1 L Su',
+          systemQty: 127,
+          realQty: 120,
+          difference: -7,
+          updatedAt: '2026-11-22T18:00:00Z',
+        },
+      ],
+    },
+  ];
+
+  const depoMovements: DepoMovement[] = [
+    {
+      id: 'dm-cnt-1',
+      movementType: 'inventory_count_adjustment',
+      productId: 'p-1l',
+      productName: '1 L Su',
+      quantityDelta: -7,
+      stockBefore: 127,
+      stockAfter: 120,
+      referenceId: 'cnt-1',
+      countId: 'cnt-1',
+      countNumber: 'SAY-20261122-01',
+      date: '2026-11-22',
+      time: '18:00',
+      sourceLabel: 'Sayım düzəlişi',
+      note: '7 ədəd çatışmazlıq',
+      createdBy: 'admin',
+      createdAt: '2026-11-22T18:00:00Z',
+    },
+  ];
+
+  // Live stock: 10 + 120 - 3 - 7 = 120
+  const stockInfo = calculateProductStock(water1L, purchases, sales, 5);
+  assert.equal(stockInfo.activeStock, 120);
+
+  // Even when adjustmentOffset reduces stock well below totalPurchased (e.g., target = 2 -> offset = -125)
+  const lowTargetProduct: Product = { ...water1L, adjustmentOffset: -125 };
+  assert.equal(calculateProductStock(lowTargetProduct, purchases, sales, 5).activeStock, 2);
+
+  // Per-product movement history (newest first)
+  const history = buildProductMovementHistory({
+    product: water1L,
+    purchases,
+    sales,
+    depoMovements,
+    inventoryCounts,
+  });
+  assert.equal(history.length, 3);
+  assert.equal(history[0].operationLabel, 'Sayım düzəlişi');
+  assert.equal(history[0].countNumber, 'SAY-20261122-01');
+  assert.equal(history[0].stockBefore, 127);
+  assert.equal(history[0].stockAfter, 120);
+
+  assert.equal(history[1].operationLabel, 'Mal qəbulu');
+  assert.equal(history[1].stockBefore, 7);
+  assert.equal(history[1].stockAfter, 127);
+
+  assert.equal(history[2].operationLabel, 'Satış');
+  assert.equal(history[2].stockBefore, 10);
+  assert.equal(history[2].stockAfter, 7);
+});
+
 
 
 

@@ -17,6 +17,8 @@ import {
   SaleItem,
   SalePaymentSplit,
   SaleEditEntry,
+  InventoryCount,
+  InventoryCountItem,
 } from '../types';
 import { getTodayISODate, getCurrentTimeHHMM } from '../utils/dateUtils';
 import { calculateProductStock } from '../utils/stockCalculations';
@@ -57,6 +59,10 @@ import {
   mapCustomerBalanceTxToDB,
   mapDBToDepoMovement,
   mapDepoMovementToDB,
+  mapDBToInventoryCount,
+  mapInventoryCountToDB,
+  mapDBToInventoryCountItem,
+  mapInventoryCountItemToDB,
   applyAppSettingsRows,
   serializeSettingsToKV,
 } from '../lib/supabase';
@@ -167,10 +173,31 @@ interface AppContextType {
   updateProduct: (id: string, updates: Partial<Product>) => void;
   deleteProduct: (id: string) => void;
   purchases: PurchaseIntake[];
-  addPurchase: (purchase: Omit<PurchaseIntake, 'id' | 'createdAt' | 'createdBy'>) => void;
+  addPurchase: (
+    purchase: Omit<PurchaseIntake, 'id' | 'createdAt' | 'createdBy'>
+  ) => Promise<{ success: boolean; error?: string; purchase?: PurchaseIntake; stockAfter?: number }>;
   deletePurchase: (id: string) => void;
   depoMovements: DepoMovement[];
   recordManualDepoAdjustment: (params: RecordDepoAdjustmentParams) => Promise<{ success: boolean; error?: string }>;
+  inventoryCounts: InventoryCount[];
+  createInventoryCountDraft: (params: {
+    countDate: string;
+    note?: string;
+    prefillAllProducts?: boolean;
+  }) => Promise<{ success: boolean; count?: InventoryCount; error?: string }>;
+  upsertInventoryCountItems: (
+    countId: string,
+    items: InventoryCountItem[],
+    note?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  deleteInventoryCountDraft: (countId: string) => Promise<{ success: boolean; error?: string }>;
+  confirmInventoryCount: (countId: string) => Promise<{
+    success: boolean;
+    error?: string;
+    adjustedCount?: number;
+    surplusUnits?: number;
+    shortageUnits?: number;
+  }>;
   sales: Sale[];
   addSale: (saleData: {
     items: { productId: string; quantity: number }[];
@@ -308,6 +335,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [products, setProducts] = useState<Product[]>(() => loadFromStorage('products', INITIAL_PRODUCTS));
   const [purchases, setPurchases] = useState<PurchaseIntake[]>(() => loadFromStorage('purchases', INITIAL_PURCHASES));
   const [depoMovements, setDepoMovements] = useState<DepoMovement[]>(() => loadFromStorage('depoMovements', []));
+  const [inventoryCounts, setInventoryCounts] = useState<InventoryCount[]>(() =>
+    loadFromStorage('inventoryCounts', [])
+  );
   const [sales, setSales] = useState<Sale[]>(() => loadFromStorage('sales', INITIAL_SALES));
   const [debts, setDebts] = useState<DebtRecord[]>(() => loadFromStorage('debts', INITIAL_DEBTS));
   const [customerAccounts, setCustomerAccounts] = useState<CustomerAccount[]>(() =>
@@ -379,6 +409,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         customersRes,
         balanceTxRes,
         depoMovementsRes,
+        invCountsRes,
+        invCountItemsRes,
       ] = await Promise.all([
         supabase.from('products').select('*'),
         supabase.from('users').select('*'),
@@ -393,6 +425,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         supabase.from('customer_accounts').select('*').order('name'),
         supabase.from('customer_balance_transactions').select('*').order('created_at', { ascending: false }),
         supabase.from('depo_movements').select('*').order('created_at', { ascending: false }),
+        supabase.from('inventory_counts').select('*').order('created_at', { ascending: false }),
+        supabase.from('inventory_count_items').select('*'),
       ]);
 
       if (prodsRes.data && prodsRes.data.length > 0) setProducts(prodsRes.data.map(mapDBToProduct));
@@ -401,6 +435,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (purchasesRes.data) setPurchases(purchasesRes.data.map(mapDBToPurchase));
       if (!depoMovementsRes.error && depoMovementsRes.data) {
         setDepoMovements(depoMovementsRes.data.map(mapDBToDepoMovement));
+      }
+      if (!invCountsRes.error && invCountsRes.data) {
+        const itemsByCount: Record<string, InventoryCountItem[]> = {};
+        if (!invCountItemsRes.error && invCountItemsRes.data) {
+          for (const row of invCountItemsRes.data) {
+            const mappedItem = mapDBToInventoryCountItem(row);
+            if (!itemsByCount[mappedItem.countId]) itemsByCount[mappedItem.countId] = [];
+            itemsByCount[mappedItem.countId].push(mappedItem);
+          }
+        }
+        setInventoryCounts(
+          invCountsRes.data.map((row: any) =>
+            mapDBToInventoryCount(row, (itemsByCount[row.id] || []).sort((a, b) => a.productName.localeCompare(b.productName, 'az')))
+          )
+        );
       }
 
       if (debtsRes.data) {
@@ -680,8 +729,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             if (prev.some((m) => m.id === newDm.id)) return prev;
             return [newDm, ...prev];
           });
+        } else if (payload.eventType === 'UPDATE') {
+          const updated = mapDBToDepoMovement(payload.new);
+          setDepoMovements((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
         } else if (payload.eventType === 'DELETE') {
           setDepoMovements((prev) => prev.filter((m) => m.id !== payload.old.id));
+        }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_counts' }, (payload) => {
+        if (!isMounted) return;
+        if (payload.eventType === 'INSERT') {
+          const newCount = mapDBToInventoryCount(payload.new, []);
+          setInventoryCounts((prev) => {
+            if (prev.some((c) => c.id === newCount.id)) return prev;
+            return [newCount, ...prev];
+          });
+        } else if (payload.eventType === 'UPDATE') {
+          const updatedHeader = mapDBToInventoryCount(payload.new, []);
+          setInventoryCounts((prev) =>
+            prev.map((c) => (c.id === updatedHeader.id ? { ...updatedHeader, items: c.items } : c))
+          );
+        } else if (payload.eventType === 'DELETE') {
+          setInventoryCounts((prev) => prev.filter((c) => c.id !== payload.old.id));
+        }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'inventory_count_items' }, (payload) => {
+        if (!isMounted) return;
+        if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+          const item = mapDBToInventoryCountItem(payload.new);
+          setInventoryCounts((prev) =>
+            prev.map((c) => {
+              if (c.id !== item.countId) return c;
+              const exists = c.items.some((i) => i.id === item.id || i.productId === item.productId);
+              const nextItems = exists
+                ? c.items.map((i) => (i.id === item.id || i.productId === item.productId ? item : i))
+                : [...c.items, item];
+              return { ...c, items: nextItems };
+            })
+          );
+        } else if (payload.eventType === 'DELETE') {
+          const oldId = payload.old?.id;
+          if (oldId) {
+            setInventoryCounts((prev) =>
+              prev.map((c) => ({ ...c, items: c.items.filter((i) => i.id !== oldId) }))
+            );
+          }
         }
       })
       .subscribe((status) => {
@@ -761,6 +853,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (depoMovements.length > 0) {
         await supabase.from('depo_movements').upsert(depoMovements.map(mapDepoMovementToDB));
       }
+      if (inventoryCounts.length > 0) {
+        await supabase.from('inventory_counts').upsert(inventoryCounts.map(mapInventoryCountToDB));
+        const allCountItems = inventoryCounts.flatMap(c =>
+          (c.items || []).map(mapInventoryCountItemToDB)
+        );
+        if (allCountItems.length > 0) {
+          await supabase.from('inventory_count_items').upsert(allCountItems);
+        }
+      }
       if (dailyReports.length > 0) {
         await supabase.from('daily_reports').upsert(dailyReports.map(mapDailyReportToDB));
       }
@@ -820,6 +921,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     saveToDualStorage('depoMovements', depoMovements);
   }, [depoMovements]);
+
+  useEffect(() => {
+    saveToDualStorage('inventoryCounts', inventoryCounts);
+  }, [inventoryCounts]);
 
   useEffect(() => {
     saveToDualStorage('sales', sales);
@@ -1059,6 +1164,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (updates.category !== undefined) dbUpdates.category = updates.category;
       if (updates.volume !== undefined) dbUpdates.volume = updates.volume;
       if (updates.initialStock !== undefined) dbUpdates.initial_stock = updates.initialStock;
+      if (updates.adjustmentOffset !== undefined) dbUpdates.adjustment_offset = updates.adjustmentOffset;
+      if (updates.currentStock !== undefined) dbUpdates.current_stock = updates.currentStock;
       if (updates.minStockAlert !== undefined) dbUpdates.min_stock_alert = updates.minStockAlert;
       if (updates.note !== undefined) dbUpdates.note = updates.note;
       if (updates.image !== undefined) dbUpdates.image = updates.image;
@@ -1080,8 +1187,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const stock = calculateProductStock(targetProd, purchases, sales, settings.minStockThreshold);
     const parsedTarget = Math.max(0, Math.trunc(Number(params.targetActiveStock) || 0));
-    const newInitialStock = Math.max(0, parsedTarget - stock.totalPurchased + stock.totalSold);
     const delta = parsedTarget - stock.activeStock;
+    const nextAdjustmentOffset = (Number(targetProd.adjustmentOffset) || 0) + delta;
     const date = (params.date || getTodayISODate()).split('T')[0];
     const time = params.time || getCurrentTimeHHMM();
     const actor = currentUser?.username || 'admin';
@@ -1089,7 +1196,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const updatedProd: Product = {
       ...targetProd,
-      initialStock: newInitialStock,
+      adjustmentOffset: nextAdjustmentOffset,
+      currentStock: parsedTarget,
       barcode: params.barcode?.trim() || targetProd.barcode,
       salePrice:
         params.salePrice !== undefined && Number.isFinite(params.salePrice) && params.salePrice >= 0
@@ -1115,7 +1223,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         stockAfter: parsedTarget,
         date,
         time,
-        sourceLabel: 'Əl ilə edilən depo düzəlişi',
+        sourceLabel: 'Admin düzəlişi',
         note:
           params.note?.trim() ||
           `Əl ilə qalıq düzəlişi (${stock.activeStock} -> ${parsedTarget})`,
@@ -1145,7 +1253,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           await supabase
             .from('products')
             .update({
-              initial_stock: newInitialStock,
+              adjustment_offset: nextAdjustmentOffset,
+              current_stock: parsedTarget,
               barcode: updatedProd.barcode,
               sale_price: updatedProd.salePrice,
               buy_price: updatedProd.buyPrice,
@@ -1191,21 +1300,126 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  // Mal qəbulu və su əlavəetmə (Həm Admin, həm də İşçi su əlavə edə bilər)
-  const addPurchase = (newPur: Omit<PurchaseIntake, 'id' | 'createdAt' | 'createdBy'>) => {
+  // Mal qəbulu (atomik RPC + təkrar klik qoruması + stok/jurnal yenilənməsi)
+  const addPurchase = async (
+    newPur: Omit<PurchaseIntake, 'id' | 'createdAt' | 'createdBy'>
+  ): Promise<{ success: boolean; error?: string; purchase?: PurchaseIntake; stockAfter?: number }> => {
+    const qty = Math.floor(Number(newPur.quantity) || 0);
+    if (qty <= 0) {
+      return { success: false, error: 'Qəbul edilən miqdar ən azı 1 ədəd olmalıdır.' };
+    }
+    const targetProd = products.find(p => p.id === newPur.productId);
+    if (!targetProd) {
+      return { success: false, error: 'Seçilən məhsul bazada tapılmadı.' };
+    }
+
+    const nowTs = Date.now();
+    const idemKey =
+      newPur.idempotencyKey?.trim() ||
+      `pur-idem-${nowTs}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (
+      usedIdempotencyKeysRef.current.has(idemKey) ||
+      purchases.some(p => p.idempotencyKey && p.idempotencyKey === idemKey)
+    ) {
+      return { success: false, error: 'Bu mal qəbulu artıq qeydə alınıb.' };
+    }
+    usedIdempotencyKeysRef.current.add(idemKey);
+
+    const actor = currentUser?.username || 'admin';
+    const nowIso = new Date().toISOString();
+    const purId = `pur-${nowTs}`;
+    const cleanDate = (newPur.date || getTodayISODate()).split('T')[0];
+    const cleanPaid = Math.max(0, Math.round((Number(newPur.paidAmount) || 0) * 100) / 100);
+
+    const stockBefore = calculateProductStock(targetProd, purchases, sales, settings.minStockThreshold).activeStock;
+    let stockAfter = stockBefore + qty;
+
     const purchase: PurchaseIntake = {
-      ...newPur,
-      id: `pur-${Date.now()}`,
-      createdAt: new Date().toISOString(),
-      createdBy: currentUser?.username || 'admin',
+      id: purId,
+      date: cleanDate,
+      productId: targetProd.id,
+      productName: newPur.productName || targetProd.name,
+      quantity: qty,
+      paidAmount: cleanPaid,
+      note: newPur.note?.trim() || undefined,
+      idempotencyKey: idemKey,
+      createdAt: nowIso,
+      createdBy: actor,
     };
-    setPurchases(prev => [purchase, ...prev]);
-    addAuditLog('Mal qəbulu daxil edildi', `${purchase.productName}: ${purchase.quantity} ədəd, ${purchase.paidAmount} AZN`);
 
     const supabase = getSupabaseClient();
     if (supabase) {
-      safeDbExec(supabase.from('purchases').insert(mapPurchaseToDB(purchase)));
+      try {
+        const rpcRes = await supabase.rpc('record_purchase_intake', {
+          p_product_id: targetProd.id,
+          p_quantity: qty,
+          p_paid_amount: cleanPaid,
+          p_date: cleanDate,
+          p_note: purchase.note || null,
+          p_actor_username: actor,
+          p_idempotency_key: idemKey,
+          p_purchase_id: purId,
+        });
+
+        if (rpcRes.error) {
+          const msg = rpcRes.error.message || '';
+          if (/function|does not exist|schema cache/i.test(msg)) {
+            const insRes = await supabase.from('purchases').insert(mapPurchaseToDB(purchase));
+            if (insRes.error) {
+              usedIdempotencyKeysRef.current.delete(idemKey);
+              return { success: false, error: insRes.error.message };
+            }
+          } else {
+            usedIdempotencyKeysRef.current.delete(idemKey);
+            return { success: false, error: msg };
+          }
+        } else if (rpcRes.data && typeof rpcRes.data === 'object') {
+          const dataObj = rpcRes.data as Record<string, any>;
+          if (dataObj.status === 'duplicate') {
+            return { success: false, error: 'Bu mal qəbulu artıq qeydə alınıb.' };
+          }
+          if (typeof dataObj.stock_after === 'number') {
+            stockAfter = dataObj.stock_after;
+          }
+        }
+      } catch (err: any) {
+        usedIdempotencyKeysRef.current.delete(idemKey);
+        return { success: false, error: err?.message || 'Mal qəbulu saxlanılarkən xəta baş verdi.' };
+      }
     }
+
+    const dmEntry: DepoMovement = {
+      id: `dm-${purId}`,
+      movementType: 'purchase_in',
+      productId: targetProd.id,
+      productName: purchase.productName,
+      quantityDelta: qty,
+      stockBefore,
+      stockAfter,
+      totalAmount: cleanPaid,
+      referenceId: purId,
+      date: cleanDate,
+      time: getCurrentTimeHHMM(),
+      sourceLabel: 'Mal qəbulu',
+      note: purchase.note,
+      createdBy: actor,
+      idempotencyKey: idemKey,
+      createdAt: nowIso,
+    };
+
+    setPurchases(prev => (prev.some(p => p.id === purId) ? prev : [purchase, ...prev]));
+    setProducts(prev =>
+      prev.map(p => (p.id === targetProd.id ? { ...p, currentStock: stockAfter } : p))
+    );
+    setDepoMovements(prev => (prev.some(m => m.id === dmEntry.id) ? prev : [dmEntry, ...prev]));
+    playAlertSound('success');
+    addAuditLog(
+      'Mal qəbulu daxil edildi',
+      `${purchase.productName}: +${qty} ədəd (${stockBefore} -> ${stockAfter}), ${cleanPaid.toFixed(2)} AZN`
+    );
+
+    return { success: true, purchase, stockAfter };
   };
 
   const deletePurchase = (id: string) => {
@@ -1214,12 +1428,395 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
     setPurchases(prev => prev.filter(p => p.id !== id));
+    setDepoMovements(prev => prev.filter(m => !(m.referenceId === id && m.movementType === 'purchase_in')));
     addAuditLog('Mal qəbulu silindi', `Qəbul qeydi silindi ID: ${id}`);
 
     const supabase = getSupabaseClient();
     if (supabase) {
       safeDbExec(supabase.from('purchases').delete().eq('id', id));
     }
+  };
+
+  // ================================================================
+  // SAYIM (İNVENTARİZASİYA) SİSTEMİ
+  // ================================================================
+  const createInventoryCountDraft = async (params: {
+    countDate: string;
+    note?: string;
+    prefillAllProducts?: boolean;
+  }): Promise<{ success: boolean; count?: InventoryCount; error?: string }> => {
+    const cleanDate = (params.countDate || getTodayISODate()).split('T')[0];
+    const nowTs = Date.now();
+    const nowIso = new Date().toISOString();
+    const actor = currentUser?.username || 'admin';
+    const countId = `cnt-${nowTs}`;
+
+    const dateTag = cleanDate.replace(/-/g, '');
+    const seqNum =
+      inventoryCounts.filter(c => c.countDate === cleanDate).length + 1;
+    let countNumber = `SAY-${dateTag}-${String(seqNum).padStart(2, '0')}`;
+    if (inventoryCounts.some(c => c.countNumber === countNumber)) {
+      countNumber = `SAY-${dateTag}-${String(nowTs).slice(-4)}`;
+    }
+
+    const items: InventoryCountItem[] = params.prefillAllProducts
+      ? [...products]
+          .sort((a, b) => a.name.localeCompare(b.name, 'az'))
+          .map((prod, idx) => {
+            const sysQty = calculateProductStock(prod, purchases, sales, settings.minStockThreshold).activeStock;
+            return {
+              id: `ici-${nowTs}-${idx}`,
+              countId,
+              productId: prod.id,
+              productName: prod.name,
+              systemQty: sysQty,
+              realQty: sysQty,
+              difference: 0,
+              updatedAt: nowIso,
+            };
+          })
+      : [];
+
+    const newCount: InventoryCount = {
+      id: countId,
+      countNumber,
+      countDate: cleanDate,
+      note: params.note?.trim() || undefined,
+      status: 'draft',
+      createdBy: actor,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      items,
+    };
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const hdrRes = await supabase.from('inventory_counts').insert(mapInventoryCountToDB(newCount));
+        if (hdrRes.error) {
+          return { success: false, error: hdrRes.error.message };
+        }
+        if (items.length > 0) {
+          const itemsRes = await supabase
+            .from('inventory_count_items')
+            .insert(items.map(mapInventoryCountItemToDB));
+          if (itemsRes.error) {
+            return { success: false, error: itemsRes.error.message };
+          }
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Sayım qaralaması yaradılarkən xəta baş verdi.' };
+      }
+    }
+
+    setInventoryCounts(prev => [newCount, ...prev]);
+    addAuditLog('Sayım Qaralaması Yaradıldı', `${countNumber} (${cleanDate}) · ${items.length} məhsul`);
+    return { success: true, count: newCount };
+  };
+
+  const upsertInventoryCountItems = async (
+    countId: string,
+    items: InventoryCountItem[],
+    note?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const existing = inventoryCounts.find(c => c.id === countId);
+    if (!existing) {
+      return { success: false, error: 'Sayım sessiyası tapılmadı.' };
+    }
+    if (existing.status === 'confirmed') {
+      return { success: false, error: 'Təsdiqlənmiş sayım redaktə edilə bilməz!' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const normalizedItems: InventoryCountItem[] = items.map(it => {
+      const sysQty = Math.trunc(Number(it.systemQty) || 0);
+      const realQty = Math.max(0, Math.trunc(Number(it.realQty) || 0));
+      return {
+        ...it,
+        countId,
+        systemQty: sysQty,
+        realQty,
+        difference: realQty - sysQty,
+        updatedAt: nowIso,
+      };
+    });
+
+    const cleanNote = note !== undefined ? note.trim() || undefined : existing.note;
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const updHdr = await supabase
+          .from('inventory_counts')
+          .update({ note: cleanNote || null, updated_at: nowIso })
+          .eq('id', countId);
+        if (updHdr.error) {
+          return { success: false, error: updHdr.error.message };
+        }
+
+        const removedIds = existing.items
+          .filter(oldIt => !normalizedItems.some(newIt => newIt.id === oldIt.id))
+          .map(oldIt => oldIt.id);
+
+        if (removedIds.length > 0) {
+          const delRes = await supabase.from('inventory_count_items').delete().in('id', removedIds);
+          if (delRes.error) {
+            return { success: false, error: delRes.error.message };
+          }
+        }
+
+        if (normalizedItems.length > 0) {
+          const upRes = await supabase
+            .from('inventory_count_items')
+            .upsert(normalizedItems.map(mapInventoryCountItemToDB));
+          if (upRes.error) {
+            return { success: false, error: upRes.error.message };
+          }
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Sayım sətirləri saxlanılmadı.' };
+      }
+    }
+
+    setInventoryCounts(prev =>
+      prev.map(c =>
+        c.id === countId
+          ? {
+              ...c,
+              note: cleanNote,
+              updatedAt: nowIso,
+              items: normalizedItems,
+            }
+          : c
+      )
+    );
+
+    return { success: true };
+  };
+
+  const deleteInventoryCountDraft = async (
+    countId: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const existing = inventoryCounts.find(c => c.id === countId);
+    if (!existing) {
+      return { success: false, error: 'Sayım sessiyası tapılmadı.' };
+    }
+    if (existing.status === 'confirmed') {
+      return { success: false, error: 'Təsdiqlənmiş sayım silinə bilməz!' };
+    }
+    if (currentUser?.role !== 'admin' && existing.createdBy !== currentUser?.username) {
+      return { success: false, error: 'Bu qaralamanı yalnız Admin və ya yaradan əməkdaş silə bilər.' };
+    }
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const delRes = await supabase.from('inventory_counts').delete().eq('id', countId);
+        if (delRes.error) {
+          return { success: false, error: delRes.error.message };
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Qaralama silinərkən xəta baş verdi.' };
+      }
+    }
+
+    setInventoryCounts(prev => prev.filter(c => c.id !== countId));
+    addAuditLog('Sayım Qaralaması Silindi', `${existing.countNumber} silindi.`);
+    return { success: true };
+  };
+
+  const confirmInventoryCount = async (
+    countId: string
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    adjustedCount?: number;
+    surplusUnits?: number;
+    shortageUnits?: number;
+  }> => {
+    if (currentUser?.role !== 'admin') {
+      return { success: false, error: 'İcazə yoxdur: Sayımı yalnız Admin təsdiqləyə bilər!' };
+    }
+
+    const target = inventoryCounts.find(c => c.id === countId);
+    if (!target) {
+      return { success: false, error: 'Sayım sessiyası tapılmadı.' };
+    }
+    if (target.status === 'confirmed') {
+      return { success: false, error: 'Bu sayım artıq təsdiqlənib və bağlanıb.' };
+    }
+    if (!target.items || target.items.length === 0) {
+      return { success: false, error: 'Boş sayım sessiyasını təsdiqləmək olmaz. Ən azı 1 məhsul əlavə edin.' };
+    }
+
+    const actor = currentUser.username || 'admin';
+    const nowIso = new Date().toISOString();
+    const nowTime = getCurrentTimeHHMM();
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        // Ensure latest items are persisted before atomic DB confirmation
+        const syncItemsRes = await supabase
+          .from('inventory_count_items')
+          .upsert(target.items.map(mapInventoryCountItemToDB));
+        if (syncItemsRes.error) {
+          return { success: false, error: syncItemsRes.error.message };
+        }
+
+        const rpcRes = await supabase.rpc('confirm_inventory_count', {
+          p_count_id: countId,
+          p_actor_username: actor,
+        });
+
+        if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+          const dataObj = rpcRes.data as Record<string, any>;
+          if (dataObj.status === 'already_confirmed') {
+            await reloadFromSupabase();
+            return { success: false, error: 'Bu sayım artıq təsdiqlənib və dəyişdirilə bilməz.' };
+          }
+          await reloadFromSupabase();
+          playAlertSound('success');
+          addAuditLog(
+            'Sayım Təsdiqləndi',
+            `${target.countNumber}: ${Number(dataObj.adjusted_count) || 0} məhsul düzəldildi (+${Number(dataObj.surplus_units) || 0} artıq, -${Number(dataObj.shortage_units) || 0} çatışmazlıq)`
+          );
+          return {
+            success: true,
+            adjustedCount: Number(dataObj.adjusted_count) || 0,
+            surplusUnits: Number(dataObj.surplus_units) || 0,
+            shortageUnits: Number(dataObj.shortage_units) || 0,
+          };
+        }
+
+        const errMsg = rpcRes.error?.message || '';
+        if (errMsg && !/function|does not exist|schema cache/i.test(errMsg)) {
+          return { success: false, error: errMsg };
+        }
+      } catch (err: any) {
+        return { success: false, error: err?.message || 'Sayım təsdiqlənərkən xəta baş verdi.' };
+      }
+    }
+
+    // Local atomic update (or fallback if RPC is not deployed yet)
+    let adjustedCount = 0;
+    let surplusUnits = 0;
+    let shortageUnits = 0;
+
+    const updatedItems: InventoryCountItem[] = [];
+    const productOffsets = new Map<string, { adjustmentOffset: number; currentStock: number }>();
+    const newMovements: DepoMovement[] = [];
+
+    for (const item of target.items) {
+      const prod = products.find(p => p.id === item.productId);
+      if (!prod) continue;
+      const liveQty = calculateProductStock(prod, purchases, sales, settings.minStockThreshold).activeStock;
+      const realQty = Math.max(0, Math.trunc(Number(item.realQty) || 0));
+      const diff = realQty - liveQty;
+
+      updatedItems.push({
+        ...item,
+        systemQty: liveQty,
+        realQty,
+        difference: diff,
+        updatedAt: nowIso,
+      });
+
+      if (diff !== 0) {
+        adjustedCount += 1;
+        if (diff > 0) surplusUnits += diff;
+        else shortageUnits += Math.abs(diff);
+
+        productOffsets.set(prod.id, {
+          adjustmentOffset: (Number(prod.adjustmentOffset) || 0) + diff,
+          currentStock: realQty,
+        });
+
+        newMovements.push({
+          id: `dm-cnt-${countId}-${prod.id}`,
+          movementType: 'inventory_count_adjustment',
+          productId: prod.id,
+          productName: prod.name,
+          quantityDelta: diff,
+          stockBefore: liveQty,
+          stockAfter: realQty,
+          referenceId: countId,
+          countId,
+          countNumber: target.countNumber,
+          date: target.countDate,
+          time: nowTime,
+          sourceLabel: 'Sayım düzəlişi',
+          note:
+            item.note?.trim() ||
+            `Sayım ${target.countNumber} (${liveQty} -> ${realQty})`,
+          createdBy: actor,
+          idempotencyKey: `cnt-${countId}-${prod.id}`,
+          createdAt: nowIso,
+        });
+      }
+    }
+
+    const confirmedCount: InventoryCount = {
+      ...target,
+      status: 'confirmed',
+      confirmedBy: actor,
+      confirmedAt: nowIso,
+      updatedAt: nowIso,
+      items: updatedItems,
+    };
+
+    if (supabase) {
+      for (const [pid, vals] of productOffsets.entries()) {
+        await supabase
+          .from('products')
+          .update({
+            adjustment_offset: vals.adjustmentOffset,
+            current_stock: vals.currentStock,
+          })
+          .eq('id', pid);
+      }
+      if (newMovements.length > 0) {
+        await supabase.from('depo_movements').upsert(newMovements.map(mapDepoMovementToDB));
+      }
+      await supabase.from('inventory_count_items').upsert(updatedItems.map(mapInventoryCountItemToDB));
+      await supabase
+        .from('inventory_counts')
+        .update({
+          status: 'confirmed',
+          confirmed_by: actor,
+          confirmed_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', countId);
+    }
+
+    setProducts(prev =>
+      prev.map(p => {
+        const upd = productOffsets.get(p.id);
+        return upd ? { ...p, adjustmentOffset: upd.adjustmentOffset, currentStock: upd.currentStock } : p;
+      })
+    );
+    if (newMovements.length > 0) {
+      setDepoMovements(prev => {
+        const existingIds = new Set(prev.map(m => m.id));
+        const uniqueNew = newMovements.filter(m => !existingIds.has(m.id));
+        return [...uniqueNew, ...prev];
+      });
+    }
+    setInventoryCounts(prev => prev.map(c => (c.id === countId ? confirmedCount : c)));
+
+    playAlertSound('success');
+    addAuditLog(
+      'Sayım Təsdiqləndi',
+      `${target.countNumber}: ${adjustedCount} məhsul düzəldildi (+${surplusUnits} artıq, -${shortageUnits} çatışmazlıq)`
+    );
+
+    return {
+      success: true,
+      adjustedCount,
+      surplusUnits,
+      shortageUnits,
+    };
   };
 
   const getProductStock = useCallback(
@@ -3041,12 +3638,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDebts([]);
     setExpenses([]);
     setDailyReports([]);
+    setDepoMovements([]);
+    setInventoryCounts([]);
     saveToDualStorage('sales', []);
     saveToDualStorage('purchases', []);
     saveToDualStorage('debts', []);
     saveToDualStorage('expenses', []);
     saveToDualStorage('dailyReports', []);
-    addAuditLog('Əməliyyatlar Sıfırlandı', 'Bütün satış, borc, mal qəbulu və xərclər sıfırlandı.');
+    saveToDualStorage('depoMovements', []);
+    saveToDualStorage('inventoryCounts', []);
+    addAuditLog('Əməliyyatlar Sıfırlandı', 'Bütün satış, borc, mal qəbulu, sayım və xərclər sıfırlandı.');
 
     const supabase = getSupabaseClient();
     if (supabase) {
@@ -3057,6 +3658,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           supabase.from('debts').delete().neq('id', 'keep_all_guard_never_match'),
           supabase.from('expenses').delete().neq('id', 'keep_all_guard_never_match'),
           supabase.from('daily_reports').delete().neq('id', 'keep_all_guard_never_match'),
+          supabase.from('depo_movements').delete().neq('id', 'keep_all_guard_never_match'),
         ]);
       } catch (e) {
         console.warn('Supabase clear transactions error:', e);
@@ -3073,6 +3675,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCustomerAccounts([]);
     setDailyReports([]);
     setExpenses([]);
+    setDepoMovements([]);
+    setInventoryCounts([]);
     setSettings(INITIAL_SETTINGS);
     addAuditLog('Baza Sıfırlandı', 'Məlumatlar sıfırlandı.');
   };
@@ -3086,6 +3690,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setCustomerAccounts(INITIAL_CUSTOMERS);
     setDailyReports(INITIAL_DAILY_REPORTS);
     setExpenses(INITIAL_EXPENSES);
+    setDepoMovements([]);
+    setInventoryCounts([]);
     setSettings(INITIAL_SETTINGS);
     saveToDualStorage('users', INITIAL_USERS);
     saveToDualStorage('products', INITIAL_PRODUCTS);
@@ -3095,6 +3701,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     saveToDualStorage('customerAccounts', INITIAL_CUSTOMERS);
     saveToDualStorage('dailyReports', INITIAL_DAILY_REPORTS);
     saveToDualStorage('expenses', INITIAL_EXPENSES);
+    saveToDualStorage('depoMovements', []);
+    saveToDualStorage('inventoryCounts', []);
     saveToDualStorage('settings', INITIAL_SETTINGS);
     addAuditLog('Orijinal Baza Bərpa Edildi', '11.11.2026 tarixli orijinal sistem məlumatları tam bərpa olundu.');
   };
@@ -3109,6 +3717,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (data.customerAccounts && Array.isArray(data.customerAccounts)) setCustomerAccounts(data.customerAccounts);
       if (data.dailyReports && Array.isArray(data.dailyReports)) setDailyReports(data.dailyReports);
       if (data.expenses && Array.isArray(data.expenses)) setExpenses(data.expenses);
+      if (data.depoMovements && Array.isArray(data.depoMovements)) setDepoMovements(data.depoMovements);
+      if (data.inventoryCounts && Array.isArray(data.inventoryCounts)) setInventoryCounts(data.inventoryCounts);
       if (data.users && Array.isArray(data.users)) setUsers(data.users);
       if (data.settings) setSettings(data.settings);
       addAuditLog('Ehtiyat Nüsxə Bərpa Edildi', 'JSON faylından məlumatlar uğurla yükləndi.');
@@ -3138,6 +3748,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deletePurchase,
         depoMovements,
         recordManualDepoAdjustment,
+        inventoryCounts,
+        createInventoryCountDraft,
+        upsertInventoryCountItems,
+        deleteInventoryCountDraft,
+        confirmInventoryCount,
         sales,
         addSale,
         updateSaleDate,

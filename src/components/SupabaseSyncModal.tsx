@@ -293,7 +293,7 @@ export const SupabaseSyncModal: React.FC<SupabaseSyncModalProps> = ({ isOpen, on
                 Sol menyudan <strong>SQL Editor</strong> bölməsinə keçin.
               </li>
               <li>
-                <code>supabase_schema.sql</code> və ya <code>supabase/migrations/20261112_dynamic_branding_reports_debts.sql</code> skriptini çalışdırın (<strong>Run</strong>).
+                <code>supabase_schema.sql</code> və ya yeni yeniləmə üçün <code>supabase/migrations/20261201_inventory_counts_ledger_triggers.sql</code> skriptini çalışdırın (<strong>Run</strong>).
               </li>
               <li>
                 <strong>Project Settings &gt; API</strong> bölməsindən <strong>URL</strong> və <strong>anon key</strong>-i yuxarıdakı xanalara yazın.

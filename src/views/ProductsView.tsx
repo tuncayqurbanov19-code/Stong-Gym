@@ -19,11 +19,19 @@ import {
   ArrowUpRight,
   Warehouse,
   LayoutGrid,
+  Calendar,
+  ArrowRight,
+  ClipboardCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { DepoMovementType, Product } from '../types';
-import { formatAZN, formatDateAZ } from '../utils/dateUtils';
-import { buildDepoMovementsLedger, calculateProductStock } from '../utils/stockCalculations';
+import { formatAZN, formatDateAZ, getTodayISODate } from '../utils/dateUtils';
+import {
+  buildDepoMovementsLedger,
+  buildProductMovementHistory,
+  calculateProductStock,
+  calculateWarehouseStockForPeriod,
+} from '../utils/stockCalculations';
 import {
   findProductByBarcode,
   hasLongerBarcodePrefix,
@@ -33,10 +41,10 @@ import {
 import { playAlertSound, unlockAudioContext } from '../utils/notificationUtils';
 import { BarcodeScannerModal } from '../components/BarcodeScannerModal';
 import { TablePagination } from '../components/TablePagination';
-import { exportProductsToCSV, parseProductsCSV } from '../utils/exportUtils';
+import { exportProductsToCSV, exportWarehousePeriodToCSV, parseProductsCSV } from '../utils/exportUtils';
 
 interface ProductsViewProps {
-  initialSection?: 'catalog' | 'depo';
+  initialSection?: 'catalog' | 'depo' | 'date_search' | 'history';
 }
 
 const DEPO_PAGE_SIZE = 15;
@@ -50,6 +58,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
     purchases,
     sales,
     depoMovements,
+    inventoryCounts,
     recordManualDepoAdjustment,
     settings,
     currentUser,
@@ -59,10 +68,27 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
   const isAdmin = currentUser?.role === 'admin';
   const primaryColor = settings.primaryColor || '#E32636';
 
-  const [activeSection, setActiveSection] = useState<'catalog' | 'depo'>(initialSection);
+  const [activeSection, setActiveSection] = useState<'catalog' | 'depo' | 'date_search' | 'history'>(initialSection);
   useEffect(() => {
     setActiveSection(initialSection);
   }, [initialSection]);
+
+  // Date-range warehouse search state
+  const [periodMode, setPeriodMode] = useState<'single' | 'range'>('range');
+  const [periodStartDate, setPeriodStartDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(1);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  });
+  const [periodEndDate, setPeriodEndDate] = useState<string>(() => getTodayISODate());
+  const [periodSearch, setPeriodSearch] = useState('');
+
+  // Per-product movement history modal state
+  const [historyProduct, setHistoryProduct] = useState<Product | null>(null);
+  const [historyOpFilter, setHistoryOpFilter] = useState<'all' | DepoMovementType>('all');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -243,7 +269,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
     setQuickAdjustProduct(null);
   };
 
-  // Unified 4-Category Depo Movement Ledger
+  // Unified 5-Category Depo Movement Ledger
   const depoLedger = useMemo(
     () =>
       buildDepoMovementsLedger({
@@ -253,6 +279,64 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
       }),
     [purchases, sales, depoMovements]
   );
+
+  // Date-range Warehouse Search Summary
+  const effectivePeriodStart = periodStartDate || getTodayISODate();
+  const effectivePeriodEnd = periodMode === 'single' ? effectivePeriodStart : (periodEndDate || effectivePeriodStart);
+
+  const warehousePeriodSummary = useMemo(
+    () =>
+      calculateWarehouseStockForPeriod({
+        products,
+        purchases,
+        sales,
+        depoMovements,
+        startDate: effectivePeriodStart,
+        endDate: effectivePeriodEnd,
+        searchQuery: periodSearch,
+      }),
+    [products, purchases, sales, depoMovements, effectivePeriodStart, effectivePeriodEnd, periodSearch]
+  );
+
+  // Per-product movement history modal data
+  const productMovementHistory = useMemo(() => {
+    if (!historyProduct) return [];
+    return buildProductMovementHistory({
+      product: historyProduct,
+      purchases,
+      sales,
+      depoMovements,
+      inventoryCounts,
+    });
+  }, [historyProduct, purchases, sales, depoMovements, inventoryCounts]);
+
+  const filteredProductMovementHistory = useMemo(() => {
+    if (historyOpFilter === 'all') return productMovementHistory;
+    return productMovementHistory.filter(ev => ev.operationType === historyOpFilter);
+  }, [productMovementHistory, historyOpFilter]);
+
+  const applyPeriodPreset = (preset: 'today' | 'week' | 'month') => {
+    const today = getTodayISODate();
+    if (preset === 'today') {
+      setPeriodMode('single');
+      setPeriodStartDate(today);
+      setPeriodEndDate(today);
+      return;
+    }
+    setPeriodMode('range');
+    if (preset === 'week') {
+      const d = new Date();
+      d.setDate(d.getDate() - 6);
+      const start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      setPeriodStartDate(start);
+      setPeriodEndDate(today);
+    } else {
+      const d = new Date();
+      const start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+      setPeriodStartDate(start);
+      setPeriodEndDate(today);
+    }
+  };
 
   const filteredDepoMovements = useMemo(() => {
     const q = depoHistorySearch.trim().toLowerCase();
@@ -507,46 +591,59 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[#E5E5E5] dark:border-[#262626]">
         <div>
           <h2 className="text-xl sm:text-2xl font-bold text-[#171717] dark:text-white tracking-tight flex items-center gap-2.5">
-            <span>{activeSection === 'depo' ? 'Depo İdarəetməsi və Hərəkətlər' : 'Məhsul Kataloqu'}</span>
+            <span>
+              {activeSection === 'depo'
+                ? 'Depo Qalıqları'
+                : activeSection === 'date_search'
+                ? 'Tarixə Görə Anbar Axtarışı'
+                : activeSection === 'history'
+                ? 'Depo Hərəkət Tarixçəsi'
+                : 'Məhsul Kataloqu'}
+            </span>
             <span className="text-[11px] bg-[#E32636]/10 text-[#E32636] font-semibold px-2 py-0.5 rounded-[8px] border border-[#E32636]/20 whitespace-nowrap font-mono tabular-nums">
               {products.length} məhsul
             </span>
           </h2>
           <p className="text-xs sm:text-sm text-[#888888] mt-0.5">
             {activeSection === 'depo'
-              ? 'Anbar qalığı, kritik stok xəbərdarlığı, barkodla düzəliş və 4 kateqoriyalı hərəkət tarixçəsi'
+              ? 'Anbar qalığı, kritik stok xəbərdarlığı və barkodla qalıq düzəlişi'
+              : activeSection === 'date_search'
+              ? 'İstənilən tək tarix və ya tarix aralığı üzrə dövrün əvvəlinə qalıq, gələn, satılan və dövrün sonu qalıqları'
+              : activeSection === 'history'
+              ? 'Mal qəbulu, adi satış, balansdan çıxarış, admin düzəlişi və sayım hərəkətlərinin jurnalı'
               : 'Zal barındakı içki və məhsulların qiyməti, barkodu və aktiv qalığı'}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center p-1 bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] rounded-[10px]">
-            <button
-              type="button"
-              onClick={() => setActiveSection('catalog')}
-              style={activeSection === 'catalog' ? { backgroundColor: primaryColor } : undefined}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-[8px] transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-                activeSection === 'catalog'
-                  ? 'text-white shadow-xs'
-                  : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-              <span>Məhsullar</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveSection('depo')}
-              style={activeSection === 'depo' ? { backgroundColor: primaryColor } : undefined}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-[8px] transition-colors flex items-center gap-1.5 whitespace-nowrap ${
-                activeSection === 'depo'
-                  ? 'text-white shadow-xs'
-                  : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
-              }`}
-            >
-              <Warehouse className="w-3.5 h-3.5" />
-              <span>Depo & Tarixçə</span>
-            </button>
+          <div className="flex flex-wrap items-center p-1 bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] rounded-[10px] gap-1">
+            {(
+              [
+                { id: 'catalog', label: 'Məhsullar', icon: LayoutGrid },
+                { id: 'depo', label: 'Depo Qalıqları', icon: Warehouse },
+                { id: 'date_search', label: 'Tarixə Görə Axtarış', icon: Calendar },
+                { id: 'history', label: 'Hərəkət Tarixçəsi', icon: History },
+              ] as const
+            ).map(tab => {
+              const Icon = tab.icon;
+              const active = activeSection === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveSection(tab.id)}
+                  style={active ? { backgroundColor: primaryColor } : undefined}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-[8px] transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                    active
+                      ? 'text-white shadow-xs'
+                      : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
 
           <button
@@ -900,9 +997,21 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
                       </div>
                     </div>
 
-                    {isAdmin && (
-                      <div className="px-3.5 py-2.5 bg-[#FAFAFA] dark:bg-[#141414] border-t border-[#E5E5E5] dark:border-[#262626] flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                    <div className="px-3.5 py-2.5 bg-[#FAFAFA] dark:bg-[#141414] border-t border-[#E5E5E5] dark:border-[#262626] flex flex-wrap items-center justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHistoryProduct(product);
+                          setHistoryOpFilter('all');
+                        }}
+                        className="px-2 py-1 text-xs font-semibold text-[#171717] dark:text-zinc-200 hover:bg-[#F5F5F5] dark:hover:bg-[#222222] rounded-[8px] flex items-center gap-1 transition-colors border border-transparent hover:border-[#E5E5E5] dark:hover:border-[#2E2E2E]"
+                      >
+                        <History className="w-3.5 h-3.5 text-[#E32636]" />
+                        <span>Tarixçə</span>
+                      </button>
+
+                      {isAdmin && (
+                        <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => openEditModal(product)}
@@ -919,40 +1028,40 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
                             <SlidersHorizontal className="w-3.5 h-3.5" />
                             <span>Qalıq</span>
                           </button>
+                          {confirmDeleteId === product.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  deleteProduct(product.id);
+                                  setConfirmDeleteId(null);
+                                  showToast('success', `"${product.name}" silindi.`);
+                                }}
+                                className="px-2 py-0.5 text-[11px] font-semibold bg-[#E32636] text-white rounded-[8px]"
+                              >
+                                Sil
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="px-2 py-0.5 text-[11px] font-medium bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-zinc-300 border border-[#E5E5E5] dark:border-[#2E2E2E] rounded-[8px]"
+                              >
+                                Ləğv
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(product.id)}
+                              className="px-2 py-1 text-xs font-medium text-[#E32636] hover:bg-[#E32636]/10 rounded-[8px] flex items-center gap-1 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Sil</span>
+                            </button>
+                          )}
                         </div>
-                        {confirmDeleteId === product.id ? (
-                          <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                deleteProduct(product.id);
-                                setConfirmDeleteId(null);
-                                showToast('success', `"${product.name}" silindi.`);
-                              }}
-                              className="px-2 py-0.5 text-[11px] font-semibold bg-[#E32636] text-white rounded-[8px]"
-                            >
-                              Sil
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="px-2 py-0.5 text-[11px] font-medium bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-zinc-300 border border-[#E5E5E5] dark:border-[#2E2E2E] rounded-[8px]"
-                            >
-                              Ləğv
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(product.id)}
-                            className="px-2 py-1 text-xs font-medium text-[#E32636] hover:bg-[#E32636]/10 rounded-[8px] flex items-center gap-1 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Sil</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
+                      )}
+                    </div>
                   </div>
                 );
               })}
@@ -1031,7 +1140,7 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
                       <th className="py-3 px-4 text-right">Satış (−)</th>
                       <th className="py-3 px-4 text-right">Aktiv Qalıq</th>
                       <th className="py-3 px-4 text-center">Status</th>
-                      {isAdmin && <th className="py-3 px-4 text-center">Düzəliş</th>}
+                      <th className="py-3 px-4 text-center">Əməliyyatlar</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
@@ -1073,18 +1182,31 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
                             </span>
                           )}
                         </td>
-                        {isAdmin && (
-                          <td className="py-3 px-4 text-center">
+                        <td className="py-3 px-4 text-center">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => openQuickAdjustModal(product)}
+                              onClick={() => {
+                                setHistoryProduct(product);
+                                setHistoryOpFilter('all');
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] hover:border-[#E32636]/50 text-[#171717] dark:text-white text-[11px] font-semibold whitespace-nowrap transition-colors"
                             >
-                              <SlidersHorizontal className="w-3 h-3 text-[#E32636]" />
-                              <span>Düzəlt</span>
+                              <History className="w-3 h-3 text-[#E32636]" />
+                              <span>Tarixçə</span>
                             </button>
-                          </td>
-                        )}
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() => openQuickAdjustModal(product)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] hover:border-[#E32636]/50 text-[#171717] dark:text-white text-[11px] font-semibold whitespace-nowrap transition-colors"
+                              >
+                                <SlidersHorizontal className="w-3 h-3 text-[#E32636]" />
+                                <span>Düzəlt</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1102,180 +1224,451 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
         </section>
       )}
 
-      {/* Depo Hərəkət Tarixçəsi (4 Kateqoriya) */}
-      <section className="bg-white dark:bg-[#171717] rounded-[14px] border border-[#E5E5E5] dark:border-[#262626] overflow-hidden">
-        <div className="p-5 sm:p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#E5E5E5] dark:border-[#262626]">
-            <div>
-              <h3 className="text-base font-bold text-[#171717] dark:text-white flex items-center gap-2">
-                <History className="w-4 h-4 text-[#E32636]" />
-                <span>Depo Hərəkət Tarixçəsi (4 Kateqoriya)</span>
-              </h3>
-              <p className="text-xs text-[#888888] mt-0.5">
-                Adi satışlar, müştəri balansından çıxarışlar, anbara mal daxilolmaları və əl ilə depo düzəlişləri
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
-              <span className="px-2.5 py-1 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] text-[#171717] dark:text-zinc-200 font-semibold">
-                Adi satış: −{depoLedger.normalSaleOutQty} əd.
-              </span>
-              <span className="px-2.5 py-1 rounded-[8px] bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20 font-semibold">
-                Balansdan: −{depoLedger.balanceProductOutQty} əd.
-              </span>
-              <span className="px-2.5 py-1 rounded-[8px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 font-semibold">
-                Qəbul: +{depoLedger.purchaseInQty} əd.
-              </span>
-            </div>
-          </div>
+      {/* SECTION: DATE-RANGE WAREHOUSE SEARCH */}
+      {activeSection === 'date_search' && (
+        <section className="bg-white dark:bg-[#171717] rounded-[14px] border border-[#E5E5E5] dark:border-[#262626] overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-[#E5E5E5] dark:border-[#262626] space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#171717] dark:text-white flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-[#E32636]" />
+                  <span>Tarixə Görə Anbar Dövriyyəsi</span>
+                </h3>
+                <p className="text-xs text-[#888888] mt-0.5">
+                  Dövr: <strong className="font-mono text-[#171717] dark:text-zinc-200">{formatDateAZ(effectivePeriodStart)}</strong>
+                  {periodMode === 'range' && effectivePeriodEnd !== effectivePeriodStart && (
+                    <> — <strong className="font-mono text-[#171717] dark:text-zinc-200">{formatDateAZ(effectivePeriodEnd)}</strong></>
+                  )}
+                </p>
+              </div>
 
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: 'all', label: `Hamısı (${depoLedger.movements.length})` },
-                  { id: 'normal_sale_out', label: `Adi satışdan çıxanlar (${depoLedger.counts.normal_sale_out})` },
-                  { id: 'balance_product_out', label: `Balansdan çıxanlar (${depoLedger.counts.balance_product_out})` },
-                  { id: 'purchase_in', label: `Anbara daxil olanlar (${depoLedger.counts.purchase_in})` },
-                  { id: 'manual_adjustment', label: `Əl ilə düzəlişlər (${depoLedger.counts.manual_adjustment})` },
-                ] as const
-              ).map(tab => (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center p-1 bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] rounded-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setPeriodMode('single')}
+                    style={periodMode === 'single' ? { backgroundColor: primaryColor } : undefined}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded-[8px] transition-colors ${
+                      periodMode === 'single' ? 'text-white' : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
+                    }`}
+                  >
+                    Tək tarix
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPeriodMode('range')}
+                    style={periodMode === 'range' ? { backgroundColor: primaryColor } : undefined}
+                    className={`px-2.5 py-1 text-xs font-semibold rounded-[8px] transition-colors ${
+                      periodMode === 'range' ? 'text-white' : 'text-[#888888] hover:text-[#171717] dark:hover:text-white'
+                    }`}
+                  >
+                    Tarix aralığı
+                  </button>
+                </div>
+
                 <button
-                  key={tab.id}
                   type="button"
-                  onClick={() => setDepoCategoryFilter(tab.id)}
-                  style={depoCategoryFilter === tab.id ? { backgroundColor: primaryColor } : undefined}
-                  className={`px-3 py-1.5 text-xs font-semibold rounded-[10px] transition-all whitespace-nowrap ${
-                    depoCategoryFilter === tab.id
-                      ? 'text-white shadow-xs'
-                      : 'bg-[#F5F5F5] dark:bg-[#222222] text-[#888888] border border-[#E5E5E5] dark:border-[#262626] hover:text-[#171717] dark:hover:text-white'
-                  }`}
+                  onClick={() => applyPeriodPreset('today')}
+                  className="px-2.5 py-1.5 text-xs font-semibold bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] hover:border-[#E32636]/50 text-[#171717] dark:text-white rounded-[8px]"
                 >
-                  {tab.label}
+                  Bu gün
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => applyPeriodPreset('week')}
+                  className="px-2.5 py-1.5 text-xs font-semibold bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] hover:border-[#E32636]/50 text-[#171717] dark:text-white rounded-[8px]"
+                >
+                  Son 7 gün
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyPeriodPreset('month')}
+                  className="px-2.5 py-1.5 text-xs font-semibold bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] hover:border-[#E32636]/50 text-[#171717] dark:text-white rounded-[8px]"
+                >
+                  Bu ay
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    exportWarehousePeriodToCSV(
+                      warehousePeriodSummary.rows,
+                      effectivePeriodStart,
+                      effectivePeriodEnd
+                    )
+                  }
+                  className="px-3 py-1.5 text-xs font-semibold bg-white dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] hover:bg-[#F5F5F5] dark:hover:bg-[#2B2B2B] text-[#171717] dark:text-white rounded-[8px] flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#888888]" />
+                  <span>Excel / CSV</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 sm:w-52">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-[#888888]">
+                    {periodMode === 'single' ? 'Tarix:' : 'Başlanğıc:'}
+                  </span>
+                  <input
+                    type="date"
+                    value={periodStartDate}
+                    onChange={e => setPeriodStartDate(e.target.value)}
+                    aria-label="Anbar axtarışı başlanğıc tarixi"
+                    className="px-2.5 py-1.5 text-xs font-mono rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white"
+                  />
+                </div>
+                {periodMode === 'range' && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-[#888888]">Son:</span>
+                    <input
+                      type="date"
+                      value={periodEndDate}
+                      onChange={e => setPeriodEndDate(e.target.value)}
+                      aria-label="Anbar axtarışı son tarixi"
+                      className="px-2.5 py-1.5 text-xs font-mono rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="relative flex-1 sm:max-w-xs">
                 <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#888888]" />
                 <input
                   type="text"
-                  value={depoHistorySearch}
-                  onChange={e => setDepoHistorySearch(e.target.value)}
-                  placeholder="Məhsul, müştəri, qeyd..."
-                  className="w-full pl-8 pr-3 py-1.5 text-xs rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white placeholder:text-[#888888] focus:outline-none focus:ring-2 focus:ring-[#E32636]"
+                  value={periodSearch}
+                  onChange={e => setPeriodSearch(e.target.value)}
+                  placeholder="Məhsul adı, barkod və ya kateqoriya..."
+                  className="w-full pl-8 pr-8 py-1.5 text-xs rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white placeholder:text-[#888888] focus:outline-none focus:ring-2 focus:ring-[#E32636]"
                 />
+                {periodSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setPeriodSearch('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#888888] hover:text-[#171717] dark:hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
-              <input
-                type="date"
-                value={depoHistoryDate}
-                onChange={e => setDepoHistoryDate(e.target.value)}
-                aria-label="Depo tarixçə tarixi"
-                className="px-2.5 py-1.5 text-xs font-mono rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white"
-              />
-              {depoHistoryDate && (
-                <button
-                  type="button"
-                  onClick={() => setDepoHistoryDate('')}
-                  className="p-1.5 rounded-[10px] border border-[#E5E5E5] dark:border-[#262626] text-[#888888] hover:text-[#171717] dark:hover:text-white"
-                  title="Tarixi təmizlə"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
             </div>
           </div>
-        </div>
 
-        {filteredDepoMovements.length === 0 ? (
-          <div className="py-10 text-center text-xs text-[#888888] border-t border-[#E5E5E5] dark:border-[#262626]">
-            Seçilmiş filtr üzrə depo hərəkəti tapılmadı.
-          </div>
-        ) : (
-          <>
-            <div className="overflow-x-auto border-t border-[#E5E5E5] dark:border-[#262626]">
-              <table className="w-full text-left text-xs min-w-[780px]">
+          {warehousePeriodSummary.rows.length === 0 ? (
+            <div className="py-12 text-center text-xs text-[#888888]">
+              Axtarışa uyğun məhsul tapılmadı.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs min-w-[880px]">
                 <thead className="bg-[#FAFAFA] dark:bg-[#141414] text-[10px] uppercase tracking-wider text-[#888888] border-b border-[#E5E5E5] dark:border-[#262626] font-semibold">
                   <tr>
-                    <th className="py-2.5 px-4">Tarix & Saat</th>
-                    <th className="py-2.5 px-4">Kateqoriya / Mənbə</th>
-                    <th className="py-2.5 px-4">Məhsul</th>
-                    <th className="py-2.5 px-4 text-right">Say Dəyişimi</th>
-                    <th className="py-2.5 px-4 text-right">Məbləğ</th>
-                    <th className="py-2.5 px-4">Müştəri / Qeyd</th>
-                    <th className="py-2.5 px-4">Məsul</th>
+                    <th className="py-3 px-4">Məhsul</th>
+                    <th className="py-3 px-4">Barkod</th>
+                    <th className="py-3 px-4 text-right">Dövrün Əvvəli</th>
+                    <th className="py-3 px-4 text-right">Gəlib (+)</th>
+                    <th className="py-3 px-4 text-right">Satılıb (−)</th>
+                    <th className="py-3 px-4 text-right">Düzəliş / Sayım</th>
+                    <th className="py-3 px-4 text-right">Dövrün Sonu</th>
+                    <th className="py-3 px-4 text-right">Cari Canlı</th>
+                    <th className="py-3 px-4 text-center">Tarixçə</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
-                  {paginatedDepoMovements.map(m => {
-                    const isPositive = m.quantityDelta > 0;
-                    let badgeCls =
-                      'bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-zinc-300 border-[#E5E5E5] dark:border-[#2E2E2E]';
-                    if (m.movementType === 'balance_product_out') {
-                      badgeCls = 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20';
-                    } else if (m.movementType === 'purchase_in') {
-                      badgeCls = 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20';
-                    } else if (m.movementType === 'manual_adjustment') {
-                      badgeCls = 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20';
-                    }
-
-                    return (
-                      <tr key={m.id} className="hover:bg-[#FAFAFA] dark:hover:bg-[#222222]/50 transition-colors">
-                        <td className="py-2.5 px-4 font-mono tabular-nums text-[11px] text-[#888888] whitespace-nowrap">
-                          {formatDateAZ(m.date)} {m.time}
-                        </td>
-                        <td className="py-2.5 px-4">
-                          <span
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[8px] border text-[10px] font-semibold whitespace-nowrap ${badgeCls}`}
-                          >
-                            {isPositive ? (
-                              <ArrowDownLeft className="w-3 h-3" />
-                            ) : (
-                              <ArrowUpRight className="w-3 h-3" />
-                            )}
-                            <span>{m.sourceLabel}</span>
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-4 font-semibold text-[#171717] dark:text-white">
-                          {m.productName}
-                        </td>
-                        <td
-                          className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${
-                            isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#E32636]'
-                          }`}
+                  {warehousePeriodSummary.rows.map(row => (
+                    <tr key={row.product.id} className="hover:bg-[#FAFAFA] dark:hover:bg-[#222222]/50 transition-colors">
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-[#171717] dark:text-white">{row.product.name}</div>
+                        <div className="text-[10px] text-[#888888]">{row.product.category}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-[11px] text-[#888888]">
+                        {row.product.barcode}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#888888]">
+                        {row.openingStock}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                        {row.receivedIn > 0 ? `+${row.receivedIn}` : '0'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-[#E32636]">
+                        {row.soldOut > 0 ? `−${row.soldOut}` : '0'}
+                      </td>
+                      <td
+                        className={`py-3 px-4 text-right font-mono tabular-nums font-semibold ${
+                          row.adjustmentDelta > 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : row.adjustmentDelta < 0
+                            ? 'text-[#E32636]'
+                            : 'text-[#888888]'
+                        }`}
+                      >
+                        {row.adjustmentDelta > 0
+                          ? `+${row.adjustmentDelta}`
+                          : row.adjustmentDelta < 0
+                          ? `−${Math.abs(row.adjustmentDelta)}`
+                          : '0'}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-[#171717] dark:text-white">
+                        {row.closingStock} əd.
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#888888]">
+                        {row.currentLiveStock} əd.
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHistoryProduct(row.product);
+                            setHistoryOpFilter('all');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] hover:border-[#E32636]/50 text-[#171717] dark:text-white text-[11px] font-semibold whitespace-nowrap transition-colors"
                         >
-                          {isPositive ? `+${m.quantityDelta}` : m.quantityDelta} əd.
-                        </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#171717] dark:text-zinc-200">
-                          {m.totalAmount !== undefined ? formatAZN(m.totalAmount) : '—'}
-                        </td>
-                        <td className="py-2.5 px-4 text-[11px] text-[#888888] max-w-[220px] truncate">
-                          {m.customerName ? (
-                            <strong className="text-[#171717] dark:text-zinc-200 mr-1">
-                              {m.customerName}
-                            </strong>
-                          ) : null}
-                          {m.note || '—'}
-                        </td>
-                        <td className="py-2.5 px-4 font-mono text-[11px] text-[#888888]">
-                          @{m.createdBy || 'sistem'}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                          <History className="w-3 h-3 text-[#E32636]" />
+                          <span>Bax</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
+                <tfoot className="bg-[#FAFAFA] dark:bg-[#141414] border-t-2 border-[#E5E5E5] dark:border-[#2E2E2E] font-bold">
+                  <tr>
+                    <td className="py-3 px-4 text-[#171717] dark:text-white">
+                      ÜMUMİ YEKUN ({warehousePeriodSummary.rows.length} məhsul)
+                    </td>
+                    <td className="py-3 px-4 text-[#888888]">—</td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#171717] dark:text-white">
+                      {warehousePeriodSummary.totals.openingStock}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+                      +{warehousePeriodSummary.totals.receivedIn}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#E32636]">
+                      −{warehousePeriodSummary.totals.soldOut}
+                    </td>
+                    <td
+                      className={`py-3 px-4 text-right font-mono tabular-nums ${
+                        warehousePeriodSummary.totals.adjustmentDelta > 0
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : warehousePeriodSummary.totals.adjustmentDelta < 0
+                          ? 'text-[#E32636]'
+                          : 'text-[#888888]'
+                      }`}
+                    >
+                      {warehousePeriodSummary.totals.adjustmentDelta > 0
+                        ? `+${warehousePeriodSummary.totals.adjustmentDelta}`
+                        : warehousePeriodSummary.totals.adjustmentDelta < 0
+                        ? `−${Math.abs(warehousePeriodSummary.totals.adjustmentDelta)}`
+                        : '0'}
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#171717] dark:text-white">
+                      {warehousePeriodSummary.totals.closingStock} əd.
+                    </td>
+                    <td className="py-3 px-4 text-right font-mono tabular-nums text-[#171717] dark:text-white">
+                      {warehousePeriodSummary.totals.currentLiveStock} əd.
+                    </td>
+                    <td className="py-3 px-4" />
+                  </tr>
+                </tfoot>
               </table>
             </div>
-            <TablePagination
-              totalItems={filteredDepoMovements.length}
-              pageSize={DEPO_PAGE_SIZE}
-              currentPage={safeDepoHistoryPage}
-              onPageChange={setDepoHistoryPage}
-              primaryColor={primaryColor}
-            />
-          </>
-        )}
-      </section>
+          )}
+        </section>
+      )}
+
+      {/* SECTION: DEPO MOVEMENT HISTORY (5 CATEGORIES) */}
+      {activeSection === 'history' && (
+        <section className="bg-white dark:bg-[#171717] rounded-[14px] border border-[#E5E5E5] dark:border-[#262626] overflow-hidden">
+          <div className="p-5 sm:p-6 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#E5E5E5] dark:border-[#262626]">
+              <div>
+                <h3 className="text-base font-bold text-[#171717] dark:text-white flex items-center gap-2">
+                  <History className="w-4 h-4 text-[#E32636]" />
+                  <span>Depo Hərəkət Tarixçəsi (5 Kateqoriya)</span>
+                </h3>
+                <p className="text-xs text-[#888888] mt-0.5">
+                  Adi satışlar, müştəri balansından çıxarışlar, mal qəbulu, admin düzəlişləri və sayım nəticələri
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono tabular-nums">
+                <span className="px-2.5 py-1 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#262626] text-[#171717] dark:text-zinc-200 font-semibold">
+                  Adi satış: −{depoLedger.normalSaleOutQty} əd.
+                </span>
+                <span className="px-2.5 py-1 rounded-[8px] bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20 font-semibold">
+                  Balansdan: −{depoLedger.balanceProductOutQty} əd.
+                </span>
+                <span className="px-2.5 py-1 rounded-[8px] bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 font-semibold">
+                  Qəbul: +{depoLedger.purchaseInQty} əd.
+                </span>
+                <span className="px-2.5 py-1 rounded-[8px] bg-violet-500/10 text-violet-700 dark:text-violet-300 border border-violet-500/20 font-semibold">
+                  Sayım: {depoLedger.inventoryCountAdjustmentNetDelta >= 0 ? `+${depoLedger.inventoryCountAdjustmentNetDelta}` : depoLedger.inventoryCountAdjustmentNetDelta} əd.
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `Hamısı (${depoLedger.movements.length})` },
+                    { id: 'normal_sale_out', label: `Adi satış (${depoLedger.counts.normal_sale_out})` },
+                    { id: 'balance_product_out', label: `Balansdan (${depoLedger.counts.balance_product_out})` },
+                    { id: 'purchase_in', label: `Mal qəbulu (${depoLedger.counts.purchase_in})` },
+                    { id: 'manual_adjustment', label: `Admin düzəlişi (${depoLedger.counts.manual_adjustment})` },
+                    { id: 'inventory_count_adjustment', label: `Sayım düzəlişləri (${depoLedger.counts.inventory_count_adjustment})` },
+                  ] as const
+                ).map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDepoCategoryFilter(tab.id)}
+                    style={depoCategoryFilter === tab.id ? { backgroundColor: primaryColor } : undefined}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-[10px] transition-all whitespace-nowrap ${
+                      depoCategoryFilter === tab.id
+                        ? 'text-white shadow-xs'
+                        : 'bg-[#F5F5F5] dark:bg-[#222222] text-[#888888] border border-[#E5E5E5] dark:border-[#262626] hover:text-[#171717] dark:hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 sm:w-52">
+                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#888888]" />
+                  <input
+                    type="text"
+                    value={depoHistorySearch}
+                    onChange={e => setDepoHistorySearch(e.target.value)}
+                    placeholder="Məhsul, müştəri, qeyd..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white placeholder:text-[#888888] focus:outline-none focus:ring-2 focus:ring-[#E32636]"
+                  />
+                </div>
+                <input
+                  type="date"
+                  value={depoHistoryDate}
+                  onChange={e => setDepoHistoryDate(e.target.value)}
+                  aria-label="Depo tarixçə tarixi"
+                  className="px-2.5 py-1.5 text-xs font-mono rounded-[10px] border border-[#E5E5E5] dark:border-[#2E2E2E] bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-white"
+                />
+                {depoHistoryDate && (
+                  <button
+                    type="button"
+                    onClick={() => setDepoHistoryDate('')}
+                    className="p-1.5 rounded-[10px] border border-[#E5E5E5] dark:border-[#262626] text-[#888888] hover:text-[#171717] dark:hover:text-white"
+                    title="Tarixi təmizlə"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {filteredDepoMovements.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[#888888] border-t border-[#E5E5E5] dark:border-[#262626]">
+              Seçilmiş filtr üzrə depo hərəkəti tapılmadı.
+            </div>
+          ) : (
+            <>
+              <div className="overflow-x-auto border-t border-[#E5E5E5] dark:border-[#262626]">
+                <table className="w-full text-left text-xs min-w-[820px]">
+                  <thead className="bg-[#FAFAFA] dark:bg-[#141414] text-[10px] uppercase tracking-wider text-[#888888] border-b border-[#E5E5E5] dark:border-[#262626] font-semibold">
+                    <tr>
+                      <th className="py-2.5 px-4">Tarix & Saat</th>
+                      <th className="py-2.5 px-4">Kateqoriya / Mənbə</th>
+                      <th className="py-2.5 px-4">Məhsul</th>
+                      <th className="py-2.5 px-4 text-right">Say Dəyişimi</th>
+                      <th className="py-2.5 px-4 text-center">Qalıq Dəyişimi</th>
+                      <th className="py-2.5 px-4 text-right">Məbləğ</th>
+                      <th className="py-2.5 px-4">Müştəri / Qeyd</th>
+                      <th className="py-2.5 px-4">Məsul</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
+                    {paginatedDepoMovements.map(m => {
+                      const isPositive = m.quantityDelta > 0;
+                      let badgeCls =
+                        'bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-zinc-300 border-[#E5E5E5] dark:border-[#2E2E2E]';
+                      if (m.movementType === 'balance_product_out') {
+                        badgeCls = 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20';
+                      } else if (m.movementType === 'purchase_in') {
+                        badgeCls = 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20';
+                      } else if (m.movementType === 'manual_adjustment') {
+                        badgeCls = 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20';
+                      } else if (m.movementType === 'inventory_count_adjustment') {
+                        badgeCls = 'bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/20';
+                      }
+
+                      return (
+                        <tr key={m.id} className="hover:bg-[#FAFAFA] dark:hover:bg-[#222222]/50 transition-colors">
+                          <td className="py-2.5 px-4 font-mono tabular-nums text-[11px] text-[#888888] whitespace-nowrap">
+                            {formatDateAZ(m.date)} {m.time}
+                          </td>
+                          <td className="py-2.5 px-4">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[8px] border text-[10px] font-semibold whitespace-nowrap ${badgeCls}`}
+                            >
+                              {isPositive ? (
+                                <ArrowDownLeft className="w-3 h-3" />
+                              ) : (
+                                <ArrowUpRight className="w-3 h-3" />
+                              )}
+                              <span>{m.sourceLabel}</span>
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 font-semibold text-[#171717] dark:text-white">
+                            {m.productName}
+                          </td>
+                          <td
+                            className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${
+                              isPositive ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#E32636]'
+                            }`}
+                          >
+                            {isPositive ? `+${m.quantityDelta}` : `−${Math.abs(m.quantityDelta)}`} əd.
+                          </td>
+                          <td className="py-2.5 px-4 text-center font-mono tabular-nums text-[11px] text-[#888888] whitespace-nowrap">
+                            {m.stockBefore !== undefined && m.stockAfter !== undefined
+                              ? `${m.stockBefore} → ${m.stockAfter}`
+                              : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#171717] dark:text-zinc-200">
+                            {m.totalAmount !== undefined ? formatAZN(m.totalAmount) : '—'}
+                          </td>
+                          <td className="py-2.5 px-4 text-[11px] text-[#888888] max-w-[220px] truncate">
+                            {m.countNumber && (
+                              <span className="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-700 dark:text-violet-300 font-mono text-[10px]">
+                                {m.countNumber}
+                              </span>
+                            )}
+                            {m.customerName ? (
+                              <strong className="text-[#171717] dark:text-zinc-200 mr-1">
+                                {m.customerName}
+                              </strong>
+                            ) : null}
+                            {m.note || '—'}
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-[11px] text-[#888888]">
+                            @{m.createdBy || 'sistem'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              <TablePagination
+                totalItems={filteredDepoMovements.length}
+                pageSize={DEPO_PAGE_SIZE}
+                currentPage={safeDepoHistoryPage}
+                onPageChange={setDepoHistoryPage}
+                primaryColor={primaryColor}
+              />
+            </>
+          )}
+        </section>
+      )}
 
       {/* Create / Edit Modal */}
       {isModalOpen && (
@@ -1636,6 +2029,157 @@ export const ProductsView: React.FC<ProductsViewProps> = ({ initialSection = 'ca
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Per-Product Chronological Movement History Modal */}
+      {historyProduct && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
+          <div className="bg-white dark:bg-[#171717] w-full max-w-4xl rounded-[14px] shadow-2xl border border-[#E5E5E5] dark:border-[#262626] overflow-hidden flex flex-col max-h-[88vh]">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-[#E5E5E5] dark:border-[#262626]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <h3 className="text-base font-bold text-[#171717] dark:text-white truncate">
+                    Məhsul Tarixçəsi: {historyProduct.name}
+                  </h3>
+                  <span className="px-2 py-0.5 rounded-[8px] bg-[#E32636]/10 text-[#E32636] border border-[#E32636]/20 text-xs font-mono font-bold tabular-nums">
+                    Cari qalıq: {calculateProductStock(historyProduct, purchases, sales, settings.minStockThreshold).activeStock} əd.
+                  </span>
+                </div>
+                <p className="text-xs text-[#888888] mt-0.5 font-mono">
+                  Barkod: {historyProduct.barcode} · Kateqoriya: {historyProduct.category}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryProduct(null)}
+                className="p-1.5 text-[#888888] hover:text-[#171717] dark:hover:text-white rounded-[8px]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="px-6 py-3 border-b border-[#E5E5E5] dark:border-[#262626] bg-[#FAFAFA] dark:bg-[#141414] flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `Hamısı (${productMovementHistory.length})` },
+                  { id: 'purchase_in', label: 'Mal qəbulu' },
+                  { id: 'normal_sale_out', label: 'Satış' },
+                  { id: 'balance_product_out', label: 'Balansdan çıxarış' },
+                  { id: 'manual_adjustment', label: 'Admin düzəlişi' },
+                  { id: 'inventory_count_adjustment', label: 'Sayım düzəlişi' },
+                ] as const
+              ).map(f => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setHistoryOpFilter(f.id)}
+                  style={historyOpFilter === f.id ? { backgroundColor: primaryColor } : undefined}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-[8px] transition-colors whitespace-nowrap ${
+                    historyOpFilter === f.id
+                      ? 'text-white shadow-xs'
+                      : 'bg-white dark:bg-[#222222] text-[#888888] border border-[#E5E5E5] dark:border-[#262626] hover:text-[#171717] dark:hover:text-white'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto">
+              {filteredProductMovementHistory.length === 0 ? (
+                <div className="py-12 text-center text-xs text-[#888888]">
+                  Bu məhsul üzrə seçilmiş filtrdə hərəkət qeydi yoxdur.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs min-w-[680px]">
+                    <thead className="bg-[#FAFAFA] dark:bg-[#141414] text-[10px] uppercase tracking-wider text-[#888888] border-b border-[#E5E5E5] dark:border-[#262626] font-semibold sticky top-0">
+                      <tr>
+                        <th className="py-2.5 px-4">Tarix & Saat</th>
+                        <th className="py-2.5 px-4">Əməliyyat Növü</th>
+                        <th className="py-2.5 px-4 text-right">Miqdar</th>
+                        <th className="py-2.5 px-4 text-right">Əvvəlki qalıq</th>
+                        <th className="py-2.5 px-4 text-right">Sonrakı qalıq</th>
+                        <th className="py-2.5 px-4">Kim etdi</th>
+                        <th className="py-2.5 px-4">Qeyd / Sayım №</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5E5E5] dark:divide-[#262626]">
+                      {filteredProductMovementHistory.map(ev => {
+                        const isPos = ev.quantityDelta > 0;
+                        let badgeStyle =
+                          'bg-[#F5F5F5] dark:bg-[#222222] text-[#171717] dark:text-zinc-300 border-[#E5E5E5] dark:border-[#2E2E2E]';
+                        if (ev.operationType === 'purchase_in') {
+                          badgeStyle = 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20';
+                        } else if (ev.operationType === 'balance_product_out') {
+                          badgeStyle = 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-500/20';
+                        } else if (ev.operationType === 'manual_adjustment') {
+                          badgeStyle = 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/20';
+                        } else if (ev.operationType === 'inventory_count_adjustment') {
+                          badgeStyle = 'bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/20';
+                        }
+
+                        return (
+                          <tr key={ev.id} className="hover:bg-[#FAFAFA] dark:hover:bg-[#222222]/50">
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-[11px] text-[#888888] whitespace-nowrap">
+                              {formatDateAZ(ev.date)} {ev.time}
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[8px] border text-[10px] font-semibold whitespace-nowrap ${badgeStyle}`}
+                              >
+                                {ev.operationType === 'inventory_count_adjustment' && (
+                                  <ClipboardCheck className="w-3 h-3" />
+                                )}
+                                <span>{ev.operationLabel}</span>
+                              </span>
+                            </td>
+                            <td
+                              className={`py-2.5 px-4 text-right font-mono tabular-nums font-bold ${
+                                isPos ? 'text-emerald-600 dark:text-emerald-400' : 'text-[#E32636]'
+                              }`}
+                            >
+                              {isPos ? `+${ev.quantityDelta}` : `−${Math.abs(ev.quantityDelta)}`}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#888888]">
+                              {ev.stockBefore}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-[#171717] dark:text-white flex items-center justify-end gap-1">
+                              <ArrowRight className="w-3 h-3 text-[#888888]" />
+                              <span>{ev.stockAfter}</span>
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-[#888888]">
+                              @{ev.actor}
+                            </td>
+                            <td className="py-2.5 px-4 text-[11px] text-[#888888]">
+                              {ev.countNumber && (
+                                <span className="inline-block mr-1.5 px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-700 dark:text-violet-300 font-mono text-[10px]">
+                                  {ev.countNumber}
+                                </span>
+                              )}
+                              {ev.note || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-3 border-t border-[#E5E5E5] dark:border-[#262626] flex justify-end">
+              <button
+                type="button"
+                onClick={() => setHistoryProduct(null)}
+                style={{ backgroundColor: primaryColor }}
+                className="px-4 py-2 text-xs font-semibold text-white rounded-[10px] hover:opacity-90"
+              >
+                Bağla
+              </button>
+            </div>
           </div>
         </div>
       )}

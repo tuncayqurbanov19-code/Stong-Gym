@@ -2,14 +2,11 @@ import React, { useState } from 'react';
 import {
   LayoutDashboard,
   ShoppingCart,
-  Package,
   Warehouse,
   ArrowDownLeft,
-  Wallet,
   BookOpen,
   FileSpreadsheet,
   DollarSign,
-  Users,
   Settings as SettingsIcon,
   LogOut,
   Sun,
@@ -18,6 +15,7 @@ import {
   Database,
   Menu,
   X,
+  ClipboardCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -30,6 +28,7 @@ export type NavTab =
   | 'products'
   | 'depo'
   | 'purchases'
+  | 'inventory-count'
   | 'balances'
   | 'debts'
   | 'daily-report'
@@ -76,16 +75,11 @@ function useNavGroups(): NavGroup[] {
       ],
     },
     {
-      title: 'Anbar & Məhsul',
+      title: 'Anbar & Sayım',
       items: [
         {
           id: 'products',
-          label: 'Məhsullar',
-          icon: <Package className="w-[18px] h-[18px]" />,
-        },
-        {
-          id: 'depo',
-          label: 'Depo',
+          label: 'Anbar & Məhsullar',
           icon: <Warehouse className="w-[18px] h-[18px]" />,
         },
         {
@@ -94,19 +88,19 @@ function useNavGroups(): NavGroup[] {
           icon: <ArrowDownLeft className="w-[18px] h-[18px]" />,
           adminOnly: true,
         },
+        {
+          id: 'inventory-count',
+          label: 'Sayım',
+          icon: <ClipboardCheck className="w-[18px] h-[18px]" />,
+        },
       ],
     },
     {
       title: 'Müştəri & Maliyyə',
       items: [
         {
-          id: 'balances',
-          label: 'Müştərilər / Balans',
-          icon: <Wallet className="w-[18px] h-[18px]" />,
-        },
-        {
           id: 'debts',
-          label: 'Borclar',
+          label: 'Borc & Balans',
           icon: <BookOpen className="w-[18px] h-[18px]" />,
         },
         {
@@ -121,14 +115,8 @@ function useNavGroups(): NavGroup[] {
       title: 'Sistem',
       items: [
         {
-          id: 'staff',
-          label: 'İşçilər',
-          icon: <Users className="w-[18px] h-[18px]" />,
-          adminOnly: true,
-        },
-        {
           id: 'admin',
-          label: 'Tənzimləmələr',
+          label: 'Admin & Ayarlar',
           icon: <SettingsIcon className="w-[18px] h-[18px]" />,
           adminOnly: true,
         },
@@ -140,15 +128,16 @@ function useNavGroups(): NavGroup[] {
 const TAB_TITLES: Record<NavTab, string> = {
   dashboard: 'Dashboard',
   pos: 'Satışlar (Kassa / POS)',
-  products: 'Məhsullar',
+  products: 'Anbar & Məhsullar',
   depo: 'Depo İdarəetməsi',
   purchases: 'Mal Qəbulu',
+  'inventory-count': 'Sayım (İnventarizasiya)',
   balances: 'Müştərilər & Balanslar',
-  debts: 'Borclar',
+  debts: 'Borc & Balans',
   'daily-report': 'Hesabatlar',
   expenses: 'Xərclər',
-  staff: 'İşçilər',
-  admin: 'Tənzimləmələr',
+  staff: 'İşçilər & Ayarlar',
+  admin: 'Admin & Ayarlar',
 };
 
 export const Sidebar: React.FC<NavigationProps> = ({ activeTab, setActiveTab }) => {
@@ -185,7 +174,11 @@ export const Sidebar: React.FC<NavigationProps> = ({ activeTab, setActiveTab }) 
                 {group.title}
               </div>
               {visibleItems.map((item) => {
-                const isActive = activeTab === item.id;
+                const isActive =
+                  activeTab === item.id ||
+                  (item.id === 'products' && activeTab === 'depo') ||
+                  (item.id === 'debts' && activeTab === 'balances') ||
+                  (item.id === 'admin' && activeTab === 'staff');
                 return (
                   <button
                     key={item.id}
@@ -449,7 +442,11 @@ export const MobileDrawer: React.FC<{
                   {group.title}
                 </div>
                 {visibleItems.map((item) => {
-                  const isActive = activeTab === item.id;
+                  const isActive =
+                    activeTab === item.id ||
+                    (item.id === 'products' && activeTab === 'depo') ||
+                    (item.id === 'debts' && activeTab === 'balances') ||
+                    (item.id === 'admin' && activeTab === 'staff');
                   return (
                     <button
                       key={item.id}
@@ -509,14 +506,14 @@ export const BottomNav: React.FC<NavigationProps & { onOpenDrawer?: () => void }
     ? [
         { id: 'dashboard' as NavTab, label: 'Dashboard', icon: <LayoutDashboard className="w-5 h-5" /> },
         { id: 'pos' as NavTab, label: 'Satış', icon: <ShoppingCart className="w-5 h-5" /> },
-        { id: 'depo' as NavTab, label: 'Depo', icon: <Warehouse className="w-5 h-5" /> },
-        { id: 'debts' as NavTab, label: 'Borclar', icon: <BookOpen className="w-5 h-5" /> },
+        { id: 'products' as NavTab, label: 'Anbar', icon: <Warehouse className="w-5 h-5" /> },
+        { id: 'inventory-count' as NavTab, label: 'Sayım', icon: <ClipboardCheck className="w-5 h-5" /> },
       ]
     : [
         { id: 'pos' as NavTab, label: 'Satış', icon: <ShoppingCart className="w-5 h-5" /> },
-        { id: 'products' as NavTab, label: 'Məhsul', icon: <Package className="w-5 h-5" /> },
-        { id: 'debts' as NavTab, label: 'Borclar', icon: <BookOpen className="w-5 h-5" /> },
-        { id: 'daily-report' as NavTab, label: 'Hesabat', icon: <FileSpreadsheet className="w-5 h-5" /> },
+        { id: 'products' as NavTab, label: 'Anbar', icon: <Warehouse className="w-5 h-5" /> },
+        { id: 'inventory-count' as NavTab, label: 'Sayım', icon: <ClipboardCheck className="w-5 h-5" /> },
+        { id: 'debts' as NavTab, label: 'Borc/Balans', icon: <BookOpen className="w-5 h-5" /> },
       ];
 
   return (
