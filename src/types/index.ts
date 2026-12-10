@@ -135,6 +135,9 @@ export interface DebtRecord {
   isCancelled?: boolean;
   cancelledAt?: string;
   cancelledBy?: string;
+  isDeleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
   createdAt: string;
   updatedAt: string;
 }

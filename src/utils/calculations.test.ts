@@ -1055,7 +1055,78 @@ test('Inventory count adjustmentOffset & per-product chronological ledger with s
   assert.equal(history[2].stockAfter, 7);
 });
 
+test('Deleted debts are excluded from overview and metrics while sibling debts and payment history remain intact', () => {
+  const debts: DebtRecord[] = [
+    {
+      id: 'd-keep-1',
+      debtorName: 'Əli',
+      debtorPhone: '0501234567',
+      items: [{ productName: 'Su 1L', quantity: 2, unitPrice: 1 }],
+      totalAmount: 10,
+      paidAmount: 4,
+      remainingAmount: 6,
+      date: '2026-12-01',
+      status: 'qismen',
+      payments: [
+        {
+          id: 'p-1',
+          debtId: 'd-keep-1',
+          date: '2026-12-02',
+          paidAt: '2026-12-02',
+          amount: 4,
+          paymentMethod: 'naqd',
+          receivedBy: 'admin',
+        },
+      ],
+      createdAt: '2026-12-01T10:00:00Z',
+      updatedAt: '2026-12-02T10:00:00Z',
+    },
+    {
+      id: 'd-del-1',
+      debtorName: 'Əli',
+      debtorPhone: '0501234567',
+      items: [{ productName: 'Protein', quantity: 1, unitPrice: 5 }],
+      totalAmount: 5,
+      paidAmount: 2,
+      remainingAmount: 3,
+      date: '2026-12-03',
+      status: 'qismen',
+      isDeleted: true,
+      deletedAt: '2026-12-10T00:00:00Z',
+      deletedBy: 'admin',
+      payments: [
+        {
+          id: 'p-2',
+          debtId: 'd-del-1',
+          date: '2026-12-04',
+          paidAt: '2026-12-04',
+          amount: 2,
+          paymentMethod: 'kart',
+          receivedBy: 'admin',
+        },
+      ],
+      createdAt: '2026-12-03T10:00:00Z',
+      updatedAt: '2026-12-10T00:00:00Z',
+    },
+  ];
 
+  const overview = calculateDebtOverview(debts);
+  assert.equal(overview.totalRemainingDebt, 6);
+  assert.equal(overview.totalPaidDebt, 4);
+  assert.equal(overview.unpaidDebtorsCount, 1);
 
+  const checkEli = checkCustomerDebt('Əli', debts);
+  assert.equal(checkEli.hasDebt, true);
+  assert.equal(checkEli.totalRemainingDebt, 6);
+  assert.equal(checkEli.unpaidDebtCount, 1);
 
-
+  const metrics = calculateFinancialMetricsForRange({
+    sales: [],
+    debts,
+    startDate: '2026-12-01',
+    endDate: '2026-12-10',
+  });
+  assert.equal(metrics.totalUnpaidDebts, 6);
+  assert.equal(metrics.debtCollectedTotal, 4);
+  assert.equal(metrics.debtCollectedCount, 1);
+});

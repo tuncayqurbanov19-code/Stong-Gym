@@ -224,6 +224,8 @@ interface AppContextType {
   payDebt: (debtId: string, amount: number, note?: string) => void;
   acceptDebtPayment: (params: AcceptDebtPaymentParams) => Promise<{ success: boolean; error?: string }>;
   deleteDebtPayment: (debtId: string, paymentId: string) => Promise<{ success: boolean; error?: string }>;
+  deleteDebtRecord: (debtId: string) => Promise<{ success: boolean; error?: string }>;
+  deleteDebtorFromDebts: (debtorName: string) => Promise<{ success: boolean; deletedCount?: number; error?: string }>;
   customerAccounts: CustomerAccount[];
   depositToCustomer: (
     customerName: string,
@@ -453,7 +455,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       if (debtsRes.data) {
-        const mappedDebts = debtsRes.data.map(mapDBToDebt);
+        const mappedDebts = debtsRes.data.map(mapDBToDebt).filter(d => !d.isDeleted);
         if (!debtPaymentsRes.error && debtPaymentsRes.data) {
           const paymentsByDebt: Record<string, DebtPayment[]> = {};
           for (const row of debtPaymentsRes.data) {
@@ -601,12 +603,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!isMounted) return;
         if (payload.eventType === 'INSERT') {
           const newDebt = mapDBToDebt(payload.new);
+          if (newDebt.isDeleted) return;
           setDebts((prev) => {
             if (prev.some((d) => d.id === newDebt.id)) return prev;
             return [newDebt, ...prev];
           });
         } else if (payload.eventType === 'UPDATE') {
           const updated = mapDBToDebt(payload.new);
+          if (updated.isDeleted) {
+            setDebts((prev) => prev.filter((d) => d.id !== updated.id));
+            return;
+          }
           setDebts((prev) =>
             prev.map((d) => {
               if (d.id !== updated.id) return d;
@@ -3484,6 +3491,136 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
+  const deleteDebtRecord = async (
+    debtId: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const targetDebt = debts.find(d => d.id === debtId && !d.isDeleted);
+    if (!targetDebt) {
+      return { success: false, error: 'Borc qeydi tapılmadı.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = currentUser?.username || 'admin';
+    const nextDebts = debts.filter(d => d.id !== debtId);
+    setDebts(nextDebts);
+
+    const affectedPaymentDates = Array.from(
+      new Set(
+        (targetDebt.payments || [])
+          .filter(p => !p.isUpfront)
+          .map(p => (p.paidAt || p.date || '').split('T')[0])
+          .filter(Boolean)
+      )
+    );
+    if (affectedPaymentDates.length > 0) {
+      syncDailyReportsForDates(affectedPaymentDates, sales, nextDebts);
+    }
+
+    addAuditLog(
+      'Borc Qeydi Silindi',
+      `${targetDebt.debtorName}: ${targetDebt.totalAmount.toFixed(2)} AZN məbləğli borc qeydi (#${debtId}) silindi.`
+    );
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const rpcRes = await supabase.rpc('delete_debt_record', {
+          p_debt_id: debtId,
+          p_actor_username: actor,
+        });
+        if (rpcRes.error) {
+          const updRes = await supabase
+            .from('debts')
+            .update({
+              is_deleted: true,
+              deleted_at: nowIso,
+              deleted_by: actor,
+              updated_at: nowIso,
+            })
+            .eq('id', debtId);
+          if (updRes.error && /column/i.test(updRes.error.message || '')) {
+            await supabase.from('debts').delete().eq('id', debtId);
+          }
+        }
+      } catch (err) {
+        console.warn('deleteDebtRecord supabase sync warning:', err);
+      }
+    }
+
+    showToast('info', `${targetDebt.debtorName} üçün seçilmiş borc qeydi silindi.`);
+    return { success: true };
+  };
+
+  const deleteDebtorFromDebts = async (
+    debtorName: string
+  ): Promise<{ success: boolean; deletedCount?: number; error?: string }> => {
+    const cleanName = (debtorName || '').trim().toLowerCase();
+    if (!cleanName) {
+      return { success: false, error: 'Müştəri adı boş ola bilməz.' };
+    }
+
+    const matchingDebts = debts.filter(
+      d => !d.isDeleted && d.debtorName.trim().toLowerCase() === cleanName
+    );
+    if (matchingDebts.length === 0) {
+      return { success: false, error: 'Bu müştəriyə aid borc qeydi tapılmadı.' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = currentUser?.username || 'admin';
+    const matchingIds = matchingDebts.map(d => d.id);
+    const displayName = matchingDebts[0].debtorName.trim();
+    const nextDebts = debts.filter(d => d.debtorName.trim().toLowerCase() !== cleanName);
+    setDebts(nextDebts);
+
+    const affectedPaymentDates = Array.from(
+      new Set(
+        matchingDebts
+          .flatMap(d => d.payments || [])
+          .filter(p => !p.isUpfront)
+          .map(p => (p.paidAt || p.date || '').split('T')[0])
+          .filter(Boolean)
+      )
+    );
+    if (affectedPaymentDates.length > 0) {
+      syncDailyReportsForDates(affectedPaymentDates, sales, nextDebts);
+    }
+
+    addAuditLog(
+      'Borclu Müştəri Silindi',
+      `${displayName} adlı müştəri Borclar siyahısından silindi (${matchingDebts.length} qeyd).`
+    );
+
+    const supabase = getSupabaseClient();
+    if (supabase) {
+      try {
+        const rpcRes = await supabase.rpc('delete_debtor_debts', {
+          p_debtor_name: displayName,
+          p_actor_username: actor,
+        });
+        if (rpcRes.error) {
+          const updRes = await supabase
+            .from('debts')
+            .update({
+              is_deleted: true,
+              deleted_at: nowIso,
+              deleted_by: actor,
+              updated_at: nowIso,
+            })
+            .in('id', matchingIds);
+          if (updRes.error && /column/i.test(updRes.error.message || '')) {
+            await supabase.from('debts').delete().in('id', matchingIds);
+          }
+        }
+      } catch (err) {
+        console.warn('deleteDebtorFromDebts supabase sync warning:', err);
+      }
+    }
+
+    showToast('info', `${displayName} borclar siyahısından silindi.`);
+    return { success: true, deletedCount: matchingDebts.length };
+  };
+
   const saveDailyReport = (report: {
     date: string;
     cashAmount: number;
@@ -3765,6 +3902,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         payDebt,
         acceptDebtPayment,
         deleteDebtPayment,
+        deleteDebtRecord,
+        deleteDebtorFromDebts,
         customerAccounts,
         depositToCustomer,
         openOrDepositCustomerBalance,

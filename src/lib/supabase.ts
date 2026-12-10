@@ -288,6 +288,13 @@ export function mapDebtToDB(d: DebtRecord) {
     is_cancelled: Boolean(d.isCancelled),
     cancelled_at: d.cancelledAt || null,
     cancelled_by: d.cancelledBy || null,
+    ...(d.isDeleted
+      ? {
+          is_deleted: true,
+          deleted_at: d.deletedAt || null,
+          deleted_by: d.deletedBy || null,
+        }
+      : {}),
     created_at: d.createdAt,
     updated_at: d.updatedAt,
   };
@@ -328,6 +335,9 @@ export function mapDBToDebt(row: any): DebtRecord {
     isCancelled: Boolean(row.is_cancelled),
     cancelledAt: row.cancelled_at || undefined,
     cancelledBy: row.cancelled_by || undefined,
+    isDeleted: Boolean(row.is_deleted),
+    deletedAt: row.deleted_at || undefined,
+    deletedBy: row.deleted_by || undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };

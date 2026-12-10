@@ -95,6 +95,9 @@ CREATE TABLE IF NOT EXISTS public.debts (
     is_cancelled BOOLEAN NOT NULL DEFAULT false,
     cancelled_at TIMESTAMPTZ,
     cancelled_by TEXT,
+    is_deleted BOOLEAN NOT NULL DEFAULT false,
+    deleted_at TIMESTAMPTZ,
+    deleted_by TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
@@ -465,6 +468,8 @@ CREATE INDEX IF NOT EXISTS idx_debt_payments_received_by ON public.debt_payments
 CREATE INDEX IF NOT EXISTS idx_sales_date_created_by ON public.sales(date, created_by);
 CREATE INDEX IF NOT EXISTS idx_sales_date ON public.sales(date);
 CREATE INDEX IF NOT EXISTS idx_debts_status_remaining ON public.debts(status, remaining_amount);
+CREATE INDEX IF NOT EXISTS idx_debts_deleted_status ON public.debts(is_deleted, is_cancelled, status);
+CREATE INDEX IF NOT EXISTS idx_debts_debtor_name_lower ON public.debts(lower(trim(debtor_name)));
 CREATE INDEX IF NOT EXISTS idx_cbt_customer_id ON public.customer_balance_transactions(customer_id);
 CREATE INDEX IF NOT EXISTS idx_cbt_tx_date ON public.customer_balance_transactions(tx_date);
 CREATE INDEX IF NOT EXISTS idx_cbt_tx_type ON public.customer_balance_transactions(tx_type);
@@ -543,6 +548,9 @@ BEGIN
   SELECT * INTO v_debt FROM public.debts WHERE id = p_debt_id FOR UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Borc qeydi tapılmadı: %', p_debt_id;
+  END IF;
+  IF COALESCE(v_debt.is_deleted, false) OR COALESCE(v_debt.is_cancelled, false) THEN
+    RAISE EXCEPTION 'Silinmiş və ya ləğv edilmiş borc üzrə ödəniş qəbul edilə bilməz.';
   END IF;
 
   v_clean_amount := ROUND(COALESCE(p_amount, 0)::numeric, 2);
@@ -701,6 +709,71 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.delete_debt_record(
+  p_debt_id TEXT,
+  p_actor_username TEXT DEFAULT 'admin'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_debt public.debts%ROWTYPE;
+  v_now TIMESTAMPTZ := timezone('utc'::text, now());
+  v_actor TEXT := COALESCE(NULLIF(TRIM(p_actor_username), ''), 'admin');
+BEGIN
+  SELECT * INTO v_debt FROM public.debts WHERE id = p_debt_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Borc qeydi tapılmadı: %', p_debt_id;
+  END IF;
+
+  IF COALESCE(v_debt.is_deleted, false) THEN
+    RETURN jsonb_build_object('status', 'already_deleted', 'debt_id', p_debt_id, 'debtor_name', v_debt.debtor_name);
+  END IF;
+
+  UPDATE public.debts
+  SET is_deleted = true, deleted_at = v_now, deleted_by = v_actor, updated_at = v_now
+  WHERE id = p_debt_id;
+
+  RETURN jsonb_build_object('status', 'deleted', 'debt_id', p_debt_id, 'debtor_name', v_debt.debtor_name, 'deleted_by', v_actor, 'deleted_at', v_now);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.delete_debtor_debts(
+  p_debtor_name TEXT,
+  p_actor_username TEXT DEFAULT 'admin'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean_name TEXT := lower(trim(COALESCE(p_debtor_name, '')));
+  v_now TIMESTAMPTZ := timezone('utc'::text, now());
+  v_actor TEXT := COALESCE(NULLIF(TRIM(p_actor_username), ''), 'admin');
+  v_deleted_ids TEXT[];
+  v_deleted_count INTEGER := 0;
+BEGIN
+  IF v_clean_name = '' THEN
+    RAISE EXCEPTION 'Müştəri adı boş ola bilməz.';
+  END IF;
+
+  WITH updated_rows AS (
+    UPDATE public.debts
+    SET is_deleted = true, deleted_at = v_now, deleted_by = v_actor, updated_at = v_now
+    WHERE lower(trim(debtor_name)) = v_clean_name AND COALESCE(is_deleted, false) = false
+    RETURNING id
+  )
+  SELECT COALESCE(array_agg(id), ARRAY[]::TEXT[]), COUNT(*)::integer
+  INTO v_deleted_ids, v_deleted_count
+  FROM updated_rows;
+
+  RETURN jsonb_build_object('status', 'deleted', 'debtor_name', trim(p_debtor_name), 'deleted_count', v_deleted_count, 'deleted_ids', to_jsonb(v_deleted_ids), 'deleted_by', v_actor, 'deleted_at', v_now);
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.get_daily_sales_breakdown(
   p_start_date TEXT,
   p_end_date TEXT,
@@ -751,7 +824,11 @@ AS $$
       SUM(CASE WHEN dp.payment_method IN ('pos', 'kocurme') THEN dp.amount ELSE 0 END) AS debt_pos,
       SUM(dp.amount) AS debt_inflow
     FROM public.debt_payments dp
-    WHERE dp.paid_at >= p_start_date
+    JOIN public.debts d ON d.id = dp.debt_id
+    WHERE COALESCE(d.is_cancelled, false) = false
+      AND COALESCE(d.is_deleted, false) = false
+      AND COALESCE(dp.is_upfront, false) = false
+      AND dp.paid_at >= p_start_date
       AND dp.paid_at <= p_end_date
       AND (p_staff IS NULL OR lower(dp.received_by) = lower(p_staff))
     GROUP BY dp.received_by
@@ -892,6 +969,7 @@ AS $$
     FROM public.debt_payments dp
     JOIN public.debts d ON d.id = dp.debt_id
     WHERE COALESCE(d.is_cancelled, false) = false
+      AND COALESCE(d.is_deleted, false) = false
       AND COALESCE(dp.is_upfront, false) = false
       AND dp.paid_at >= p_start_date
       AND dp.paid_at <= p_end_date
@@ -921,6 +999,7 @@ AS $$
     SELECT COALESCE(SUM(remaining_amount), 0) AS total_unpaid_debts
     FROM public.debts
     WHERE COALESCE(is_cancelled, false) = false
+      AND COALESCE(is_deleted, false) = false
       AND status IN ('borcdadir', 'qismen')
       AND remaining_amount > 0
   )

@@ -64,6 +64,8 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
     addDebt,
     acceptDebtPayment,
     deleteDebtPayment,
+    deleteDebtRecord,
+    deleteDebtorFromDebts,
     products,
     purchases,
     sales,
@@ -93,6 +95,30 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
   const [expandedDebtMap, setExpandedDebtMap] = useState<Record<string, boolean>>({});
   const [confirmDeletePayId, setConfirmDeletePayId] = useState<string | null>(null);
   const [confirmDeleteCustId, setConfirmDeleteCustId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'debtor'; debtorName: string; recordsCount: number; remainingDebt: number }
+    | { kind: 'debt'; debt: DebtRecord }
+    | null
+  >(null);
+  const [isDeletingTarget, setIsDeletingTarget] = useState(false);
+
+  const handleConfirmDeleteTarget = async () => {
+    if (!deleteTarget || isDeletingTarget) return;
+    setIsDeletingTarget(true);
+    try {
+      const res =
+        deleteTarget.kind === 'debtor'
+          ? await deleteDebtorFromDebts(deleteTarget.debtorName)
+          : await deleteDebtRecord(deleteTarget.debt.id);
+      if (!res.success) {
+        showToast('error', res.error || 'Silmə əməliyyatı zamanı xəta baş verdi.');
+        return;
+      }
+      setDeleteTarget(null);
+    } finally {
+      setIsDeletingTarget(false);
+    }
+  };
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -426,7 +452,7 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
     return map;
   }, [products, purchases, sales, settings.minStockThreshold]);
 
-  const activeDebts = useMemo(() => debts.filter(d => !d.isCancelled), [debts]);
+  const activeDebts = useMemo(() => debts.filter(d => !d.isCancelled && !d.isDeleted), [debts]);
 
   // Calculate Debt Overview + Today Collected Debt Payments (excluding upfront sale splits)
   const overview = useMemo(() => calculateDebtOverview(activeDebts), [activeDebts]);
@@ -861,9 +887,27 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
               </div>
             </div>
 
-            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 ${statusBadge.cls}`}>
-              {statusBadge.label}
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${statusBadge.cls}`}>
+                {statusBadge.label}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteTarget({
+                    kind: 'debtor',
+                    debtorName: debtor.debtorName,
+                    recordsCount: debtor.records.length,
+                    remainingDebt: debtor.remainingDebt,
+                  })
+                }
+                title="Borclu müştərini sil"
+                aria-label={`${debtor.debtorName} müştərisini sil`}
+                className="p-1.5 rounded-[8px] text-zinc-400 hover:text-[#E32636] hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
 
           {/* 3-Column Financial Strip */}
@@ -937,9 +981,27 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
                       Ödə
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setDeleteTarget({ kind: 'debt', debt: r })}
+                    title="Bu borcu sil"
+                    aria-label={`${debtor.debtorName} ${formatDateAZ(r.date)} borcunu sil`}
+                    className="p-1 rounded text-zinc-400 hover:text-[#E32636] hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
                 </div>
               </div>
             ))}
+            {!isExpanded && debtor.records.length > 2 && (
+              <button
+                type="button"
+                onClick={() => toggleDebtExpanded(cardKey)}
+                className="text-[11px] font-semibold text-[#E32636] dark:text-red-400 hover:underline pt-0.5"
+              >
+                +{debtor.records.length - 2} digər borca bax
+              </button>
+            )}
           </div>
 
           {/* Expandable Payment History */}
@@ -1515,6 +1577,15 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
                               >
                                 <History className="w-3 h-3" />
                                 <span>{paymentsCount}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget({ kind: 'debt', debt: d })}
+                                title="Bu borcu sil"
+                                aria-label={`${d.debtorName} ${formatDateAZ(d.date)} borcunu sil`}
+                                className="p-1.5 rounded-[8px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] text-zinc-400 hover:text-[#E32636] hover:border-red-300 dark:hover:border-red-900/60 transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
                             </div>
                           </td>
@@ -2998,6 +3069,124 @@ export const DebtsView: React.FC<DebtsViewProps> = ({ initialTab = 'active_debto
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm Delete Debtor or Concrete Debt */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="debt-delete-confirm-title"
+        >
+          <div className="bg-white dark:bg-[#171717] w-full max-w-md rounded-[14px] shadow-2xl border border-[#E5E5E5] dark:border-[#262626] overflow-hidden">
+            <div className="p-5 border-b border-[#E5E5E5] dark:border-[#262626] flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-[10px] bg-red-50 dark:bg-red-950/60 text-[#E32636] dark:text-red-400 border border-red-200 dark:border-red-900/60 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3
+                    id="debt-delete-confirm-title"
+                    className="text-base font-bold text-[#171717] dark:text-white"
+                  >
+                    {deleteTarget.kind === 'debtor'
+                      ? 'Borclu Müştərinin Silinməsi'
+                      : 'Borc Qeydinin Silinməsi'}
+                  </h3>
+                  <p className="text-xs text-[#888888] mt-0.5">
+                    Təsdiq tələb olunur
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isDeletingTarget}
+                onClick={() => setDeleteTarget(null)}
+                className="p-1.5 text-[#888888] hover:text-[#171717] dark:hover:text-white rounded-[8px] transition-colors"
+                aria-label="Bağla"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <p className="text-sm font-semibold text-[#171717] dark:text-white">
+                Bu məlumatı silmək istədiyinizə əminsiniz?
+              </p>
+
+              {deleteTarget.kind === 'debtor' ? (
+                <div className="p-3.5 rounded-[10px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Borclu müştəri:</span>
+                    <strong className="text-[#171717] dark:text-white">{deleteTarget.debtorName}</strong>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Silinəcək borc qeydləri:</span>
+                    <strong className="font-mono text-[#171717] dark:text-white">{deleteTarget.recordsCount} ədəd</strong>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Aktiv qalıq borc:</span>
+                    <strong className="font-mono text-[#E32636] dark:text-red-400">
+                      {formatAZN(deleteTarget.remainingDebt)}
+                    </strong>
+                  </div>
+                  <p className="text-[11px] text-[#888888] pt-1 border-t border-[#E5E5E5] dark:border-[#2E2E2E]">
+                    Müştərinin yalnız Borclar bölməsindəki qeydi silinəcək; balans hesabı və digər bölmələrdəki məlumatlar dəyişməyəcək.
+                  </p>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-[10px] bg-[#F5F5F5] dark:bg-[#222222] border border-[#E5E5E5] dark:border-[#2E2E2E] space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Müştəri:</span>
+                    <strong className="text-[#171717] dark:text-white">{deleteTarget.debt.debtorName}</strong>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Tarix:</span>
+                    <strong className="font-mono text-[#171717] dark:text-white">
+                      {formatDateAZ(deleteTarget.debt.date)}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#888888] shrink-0">Məhsullar:</span>
+                    <strong className="text-[#171717] dark:text-white truncate text-right">
+                      {deleteTarget.debt.items.map(i => `${i.productName} ×${i.quantity}`).join(', ') || 'Borc'}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#888888]">Ümumi / Qalıq:</span>
+                    <strong className="font-mono text-[#E32636] dark:text-red-400">
+                      {formatAZN(deleteTarget.debt.totalAmount)} / {formatAZN(deleteTarget.debt.remainingAmount)}
+                    </strong>
+                  </div>
+                  <p className="text-[11px] text-[#888888] pt-1 border-t border-[#E5E5E5] dark:border-[#2E2E2E]">
+                    Yalnız bu konkret borc silinəcək. Müştərinin digər borcları və ödəniş tarixçəsi saxlanılacaq.
+                  </p>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-[#E5E5E5] dark:border-[#262626] flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={isDeletingTarget}
+                  onClick={() => setDeleteTarget(null)}
+                  className="px-4 py-2 text-xs font-semibold bg-[#F5F5F5] dark:bg-[#222222] hover:bg-neutral-200 dark:hover:bg-[#2a2a2a] text-[#171717] dark:text-neutral-200 border border-[#E5E5E5] dark:border-[#2E2E2E] rounded-[10px] transition-colors"
+                >
+                  Ləğv et
+                </button>
+                <button
+                  type="button"
+                  disabled={isDeletingTarget}
+                  onClick={() => void handleConfirmDeleteTarget()}
+                  style={{ backgroundColor: primaryColor }}
+                  className="px-5 py-2 text-xs font-semibold text-white rounded-[10px] hover:opacity-95 disabled:opacity-50 transition-opacity"
+                >
+                  {isDeletingTarget ? 'Silinir...' : 'Bəli, sil'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

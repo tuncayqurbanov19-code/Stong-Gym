@@ -293,7 +293,7 @@ export function calculateFinancialMetricsForRange(params: {
   let debtCollectedCount = 0;
 
   for (const debt of debts) {
-    if (debt.isCancelled) continue;
+    if (debt.isCancelled || debt.isDeleted) continue;
     for (const p of debt.payments || []) {
       if (p.isUpfront) continue; // Satış zamanı öndən ödənilən hissə artıq satış daxilolmasında hesablanıb
       const paidDate = (p.paidAt || p.date || '').split('T')[0];
@@ -362,7 +362,7 @@ export function calculateFinancialMetricsForRange(params: {
 
   const totalUnpaidDebts = round2(
     debts
-      .filter(d => !d.isCancelled && (d.status === 'borcdadir' || d.status === 'qismen') && Number(d.remainingAmount) > 0)
+      .filter(d => !d.isCancelled && !d.isDeleted && (d.status === 'borcdadir' || d.status === 'qismen') && Number(d.remainingAmount) > 0)
       .reduce((sum, d) => sum + (Number(d.remainingAmount) || 0), 0)
   );
 
@@ -743,7 +743,7 @@ export function checkCustomerDebt(
   }
 
   const customerDebts = debts.filter(d => {
-    if (d.isCancelled) return false;
+    if (d.isCancelled || d.isDeleted) return false;
     if ((d.status !== 'borcdadir' && d.status !== 'qismen') || Number(d.remainingAmount) <= 0) {
       return false;
     }
@@ -790,7 +790,7 @@ export function calculateDebtOverview(debts: DebtRecord[]): {
   totalPaidDebt: number;
   partialCount: number;
 } {
-  const activeDebts = debts.filter(d => !d.isCancelled);
+  const activeDebts = debts.filter(d => !d.isCancelled && !d.isDeleted);
   const unpaidDebts = activeDebts.filter(
     d => (d.status === 'borcdadir' || d.status === 'qismen') && Number(d.remainingAmount) > 0
   );
@@ -1207,7 +1207,7 @@ export function calculateDailyStaffBreakdown(params: {
 
   // 2. Aggregate collected subsequent debt payments (without double counting!)
   for (const debt of debts) {
-    if (debt.isCancelled) continue;
+    if (debt.isCancelled || debt.isDeleted) continue;
     for (const p of debt.payments || []) {
       if (p.isUpfront) continue;
       const paidDate = (p.paidAt || p.date || '').split('T')[0];
